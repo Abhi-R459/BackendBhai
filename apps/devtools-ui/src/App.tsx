@@ -1,11 +1,13 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import {
   Search, AlertCircle, CheckCircle2, Activity, RefreshCw, X, TerminalSquare,
-  Play, PanelBottomClose, PanelBottomOpen, ZoomIn, ZoomOut, Maximize2
+  Play, PanelBottomClose, PanelBottomOpen, ZoomIn, ZoomOut, Maximize2,
+  Copy, Check
 } from 'lucide-react';
 import { useDynamicTopology } from './hooks/useDynamicTopology';
-import { websocketUrl } from './config';
-import { fetchRequests, replayTrace, RequestSummary, ApiError } from './api/client';
+import { isLocalInspector, websocketUrl } from './config';
+import { fetchRequests, RequestSummary, ApiError } from './api/client';
+import { useConnectionMachine, useReplayMachine, useInspectionMachine } from './machines';
 
 /** Formats a duration that may legitimately be unknown. Never invents a number. */
 function ms(value: number | null | undefined): string {
@@ -52,16 +54,9 @@ const SLOW_THRESHOLDS = [
 
 export default function App() {
   const [requests, setRequests] = useState<RequestSummary[]>([]);
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [replayLog, setReplayLog] = useState<string | null>(null);
-  const [isReplaying, setIsReplaying] = useState(false);
-  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  // The console is a tool you reach for, not the default view of the app.
-  const [terminalOpen, setTerminalOpen] = useState(false);
-  const [terminalHeight, setTerminalHeight] = useState(288);
-  const [connected, setConnected] = useState(false);
+  const [copiedLog, setCopiedLog] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const liveUpdatesDuringRefresh = useRef<Map<string, RequestSummary> | null>(null);
 
   // Filters combine with AND, so any mix of them is valid.
   const [searchQuery, setSearchQuery] = useState('');
@@ -69,12 +64,79 @@ export default function App() {
   const [slowerThanMs, setSlowerThanMs] = useState(0);
   const [methodFilter, setMethodFilter] = useState<Set<string>>(new Set());
 
+  // The console is a tool you reach for, not the default view of the app.
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalHeight, setTerminalHeight] = useState(288);
   const isDragging = useRef(false);
   const dragStartY = useRef(0);
   const dragStartHeight = useRef(0);
 
-  const { nodes: graphNodes, edges: graphEdges, refresh, selectTrace, loading, error } =
-    useDynamicTopology();
+  // 1. Explicit Inspection State Machine (Trace/Graph/Node Focus)
+  const inspection = useInspectionMachine(isLocalInspector ? requests : undefined);
+  const selectedTraceId = inspection.selectedTraceId;
+  const selectedNodeId = inspection.selectedNodeId;
+  const hoveredNodeId = inspection.hoveredNodeId;
+  const selectedRequest =
+    requests.find((r) => r.traceId === selectedTraceId) ||
+    inspection.selectedRequest ||
+    null;
+
+  // 2. Explicit Topology Machine (Layout, Dynamic Streaming & Sync)
+  const {
+    nodes: graphNodes,
+    edges: graphEdges,
+    refresh,
+    status: topologyStatus,
+    loading,
+    error
+  } = useDynamicTopology(inspection.tracePath);
+
+  const refreshRequests = useCallback(async () => {
+    const liveUpdates = new Map<string, RequestSummary>();
+    liveUpdatesDuringRefresh.current = liveUpdates;
+    try {
+      const recent = await fetchRequests(50);
+      if (liveUpdatesDuringRefresh.current !== liveUpdates) return;
+      setRequests(current => {
+        const byId = new Map(current.map(request => [request.traceId, request]));
+        for (const request of recent) byId.set(request.traceId, request);
+        for (const [traceId, request] of liveUpdates) byId.set(traceId, request);
+        return [...byId.values()].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 100);
+      });
+      setLoadError(null);
+    } catch (err) {
+      if (liveUpdatesDuringRefresh.current === liveUpdates && liveUpdates.size === 0) {
+        setLoadError(err instanceof ApiError ? err.detail || err.message : 'Could not reach the platform API');
+      }
+    } finally {
+      if (liveUpdatesDuringRefresh.current === liveUpdates) liveUpdatesDuringRefresh.current = null;
+    }
+  }, []);
+
+  const handleNewRequest = useCallback((incoming: RequestSummary) => {
+    liveUpdatesDuringRefresh.current?.set(incoming.traceId, incoming);
+    setRequests(current => current.some(request => request.traceId === incoming.traceId)
+      ? current.map(request => request.traceId === incoming.traceId ? incoming : request)
+      : [incoming, ...current].slice(0, 100));
+    setLoadError(null);
+  }, []);
+
+  const handleConnectionOpen = useCallback(() => {
+    void refreshRequests();
+    void refresh();
+  }, [refresh, refreshRequests]);
+
+  // 3. Explicit Connection State Machine (Heartbeats, Backoff & Status)
+  const connection = useConnectionMachine({
+    url: isLocalInspector ? '/api/local/events' : websocketUrl('/ws'),
+    transport: isLocalInspector ? 'event-stream' : 'websocket',
+    onOpen: handleConnectionOpen,
+    onNewRequest: handleNewRequest,
+    onRefresh: refresh
+  });
+
+  // 4. Explicit Replay State Machine (Diagnostics & Delta Telemetry)
+  const replay = useReplayMachine();
 
   // ---------------------------------------------------------------- pan & zoom
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -203,55 +265,10 @@ export default function App() {
 
   // ------------------------------------------------------------------ data in
   useEffect(() => {
-    fetchRequests(50)
-      .then(setRequests)
-      .catch((err: ApiError) =>
-        setLoadError(err.detail || err.message || 'Could not reach the platform API')
-      );
-  }, []);
+    void refreshRequests();
+  }, [refreshRequests]);
 
-  useEffect(() => {
-    let ws: WebSocket;
-    let reconnectTimeout: ReturnType<typeof setTimeout>;
-    let mounted = true;
 
-    const connect = () => {
-      ws = new WebSocket(websocketUrl('/ws'));
-      ws.onopen = () => mounted && setConnected(true);
-
-      ws.onmessage = (msg) => {
-        try {
-          const payload = JSON.parse(msg.data);
-          if (payload.type !== 'new_request') return;
-          const incoming = payload.data as RequestSummary;
-          setRequests((prev) =>
-            prev.some((r) => r.traceId === incoming.traceId)
-              ? prev
-              : [incoming, ...prev].slice(0, 100)
-          );
-          refresh();
-        } catch (err) {
-          console.error('Malformed WebSocket payload', err);
-        }
-      };
-
-      ws.onclose = () => {
-        if (!mounted) return;
-        setConnected(false);
-        reconnectTimeout = setTimeout(connect, 2000);
-      };
-    };
-
-    connect();
-    return () => {
-      mounted = false;
-      clearTimeout(reconnectTimeout);
-      if (ws) {
-        ws.onclose = null;
-        ws.close();
-      }
-    };
-  }, [refresh]);
 
   // ------------------------------------------------------------------ filters
   // Methods come from what has actually been observed, not a fixed list.
@@ -268,7 +285,7 @@ export default function App() {
         if (!haystack.includes(q)) return false;
       }
       if (statusFilter === 'error' && !r.hasError) return false;
-      if (statusFilter === 'success' && r.hasError) return false;
+      if (statusFilter === 'success' && (r.hasError || r.state === 'pending')) return false;
       if (slowerThanMs > 0 && (r.durationMs ?? 0) < slowerThanMs) return false;
       if (methodFilter.size > 0 && !methodFilter.has(r.method)) return false;
       return true;
@@ -293,52 +310,27 @@ export default function App() {
     });
 
   // ------------------------------------------------------------------ actions
-  const selectedRequest = requests.find((r) => r.traceId === selectedTraceId) || null;
-
   const handleSelectRequest = (traceId: string) => {
-    const next = traceId === selectedTraceId ? null : traceId;
-    setSelectedTraceId(next);
-    setSelectedNodeId(null);
-    selectTrace(next);
+    const nextReq = traceId === selectedTraceId ? null : requests.find((r) => r.traceId === traceId) || null;
+    inspection.selectTrace(nextReq);
+    replay.selectTarget(nextReq);
   };
 
   const handleReplay = async () => {
-    if (!selectedRequest) return;
+    if (isLocalInspector || !selectedRequest || !replay.canReplay) return;
     setTerminalOpen(true);
-    setIsReplaying(true);
-    setReplayLog(null);
     try {
-      const result = await replayTrace(selectedRequest.traceId);
-      const delta =
-        result.original.durationMs === null ? null : result.durationMs - result.original.durationMs;
-      setReplayLog(
-        [
-          `[${new Date().toLocaleTimeString()}] REPLAY ${result.method} ${result.url}`,
-          '',
-          '── ORIGINAL ─────────────────────────────',
-          `  Status:  ${result.original.statusCode ?? '—'}`,
-          `  Latency: ${ms(result.original.durationMs)}`,
-          '',
-          '── REPLAY ───────────────────────────────',
-          `  Status:  ${result.statusCode ?? '—'}`,
-          `  Latency: ${ms(result.durationMs)}`,
-          delta === null ? null : `  Delta:   ${delta >= 0 ? '+' : ''}${delta}ms`,
-          result.error ? `  Error:   ${result.error}` : null,
-          '',
-          '── RESPONSE BODY ────────────────────────',
-          result.responseBody ?? '(empty)'
-        ]
-          .filter((line) => line !== null)
-          .join('\n')
-      );
-    } catch (err: any) {
-      setReplayLog(
-        `[${new Date().toLocaleTimeString()}] REPLAY FAILED\n  ${err.message}` +
-          (err.detail ? `\n  ${err.detail}` : '')
-      );
-    } finally {
-      setIsReplaying(false);
+      await replay.runReplay(selectedRequest);
+    } catch {
+      // Replay error details are preserved in replay state
     }
+  };
+
+  const handleCopyLog = () => {
+    if (!replay.replayLog) return;
+    navigator.clipboard.writeText(replay.replayLog);
+    setCopiedLog(true);
+    setTimeout(() => setCopiedLog(false), 2000);
   };
 
   const connectedNodes = useMemo(() => {
@@ -472,7 +464,20 @@ export default function App() {
     }`;
 
   return (
-    <div className="flex h-screen w-screen bg-earth-base text-earth-text font-sans antialiased overflow-hidden selection:bg-earth-border">
+    <div
+      className="flex h-screen w-screen bg-earth-base text-earth-text font-sans antialiased overflow-hidden selection:bg-earth-border"
+      data-app="backendbhai"
+      data-connection-status={connection.status}
+      data-connection-attempts={connection.reconnectAttempts}
+      data-connection-latency={connection.latencyMs ?? ''}
+      data-inspection-mode={inspection.mode}
+      data-active-trace-id={inspection.selectedTraceId ?? ''}
+      data-selected-node-id={inspection.selectedNodeId ?? ''}
+      data-topology-status={topologyStatus}
+      data-replay-status={replay.status}
+      data-replay-delta={replay.comparison?.durationDeltaMs ?? ''}
+      data-replay-status-match={String(replay.comparison?.statusMatch ?? '')}
+    >
       {/* ================= 1. SIDEPANE ================= */}
       <aside className="w-[300px] bg-white border-r border-earth-border flex flex-col shrink-0 z-20">
         <div className="px-6 py-6 flex items-center gap-3">
@@ -480,10 +485,35 @@ export default function App() {
             <Activity className="w-4 h-4 text-white" />
           </div>
           <span className="font-bold text-lg text-earth-text tracking-tight">BackendBhai</span>
-          <span
-            title={connected ? 'Live' : 'Reconnecting'}
-            className={`ml-auto w-2 h-2 rounded-full ${connected ? 'bg-earth-success' : 'bg-earth-muted'}`}
-          />
+          <div className="ml-auto flex items-center">
+            {connection.isConnected ? (
+              <span
+                title={`Live telemetry stream active${connection.latencyMs !== null ? ` • ${connection.latencyMs}ms ping` : ''}`}
+                className="flex items-center gap-1.5 text-xs text-earth-success font-medium select-none"
+              >
+                <span className="w-2 h-2 rounded-full bg-earth-success animate-pulse" />
+                Live
+              </span>
+            ) : connection.isReconnecting ? (
+              <button
+                onClick={connection.reconnectNow}
+                title={`Reconnecting (attempt #${connection.reconnectAttempts}). Click to retry now`}
+                className="flex items-center gap-1 text-[11px] text-amber-600 hover:text-amber-700 font-medium cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3 animate-spin" />
+                Retry
+              </button>
+            ) : (
+              <button
+                onClick={connection.reconnectNow}
+                title="WebSocket disconnected. Click to reconnect"
+                className="flex items-center gap-1 text-[11px] text-earth-muted hover:text-earth-accent font-medium cursor-pointer"
+              >
+                <span className="w-2 h-2 rounded-full bg-earth-muted" />
+                Offline
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="px-5 mb-3">
@@ -601,7 +631,7 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2 shrink-0 ml-2">
                   <span className={`font-mono text-[10px] ${isSelected ? 'text-white/70' : 'text-earth-muted'}`}>
-                    {ms(req.durationMs)}
+                    {req.state === 'pending' ? 'Pending' : req.state === 'aborted' ? 'Aborted' : ms(req.durationMs)}
                   </span>
                   {isError && !isSelected && <AlertCircle className="w-3.5 h-3.5 text-earth-error" />}
                 </div>
@@ -615,12 +645,52 @@ export default function App() {
       <main className="flex-1 flex flex-col min-w-0 bg-earth-base">
         <div className="px-8 pt-7 pb-4 text-center shrink-0">
           <h2 className="text-2xl font-bold text-earth-text tracking-tight">System Topology Graph</h2>
-          <p className="text-earth-muted text-sm mt-1">
-            {selectedRequest
-              ? 'Highlighted services took part in the selected trace. Latency is per hop.'
-              : 'Discovered from telemetry. Drag to pan, scroll to zoom, hover a node to trace pathways.'}
-          </p>
-          {loading && (
+          {inspection.isInspectingTrace && selectedRequest ? (
+            <div className="mt-2 flex items-center justify-center gap-2">
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-white rounded-full border border-earth-border shadow-xs text-xs">
+                <span className="font-bold text-earth-accent font-mono">{selectedRequest.method}</span>
+                <span className="font-mono text-earth-text truncate max-w-xs">{selectedRequest.path}</span>
+                {selectedRequest.state && (
+                  <span className="font-mono text-earth-muted">
+                    {selectedRequest.state === 'pending' ? 'Pending' : selectedRequest.state === 'aborted'
+                      ? 'Aborted' : selectedRequest.statusCode !== null ? `HTTP ${selectedRequest.statusCode}` : 'Completed'}
+                  </span>
+                )}
+                <span className="text-earth-muted">•</span>
+                {inspection.tracePathLoading ? (
+                  <span className="flex items-center gap-1 text-earth-muted">
+                    <RefreshCw className="w-3 h-3 animate-spin" /> Resolving execution hops...
+                  </span>
+                ) : (
+                  <span className="text-earth-muted font-mono">
+                    {inspection.tracePath && inspection.tracePath.length > 0
+                      ? `${inspection.tracePath.length} hops mapped`
+                      : 'trace path active'}
+                  </span>
+                )}
+                <button
+                  onClick={() => {
+                    inspection.selectTrace(null);
+                    replay.selectTarget(null);
+                  }}
+                  className="hover:text-earth-accent ml-1 text-earth-muted cursor-pointer"
+                  title="Deselect trace"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-earth-muted text-sm mt-1">
+              Discovered from telemetry. Drag to pan, scroll to zoom, hover a node to trace pathways.
+            </p>
+          )}
+          {topologyStatus === 'refreshing' && (
+            <p className="flex items-center justify-center gap-2 text-earth-muted text-xs mt-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Syncing live topology…
+            </p>
+          )}
+          {loading && topologyStatus === 'loading' && (
             <p className="flex items-center justify-center gap-2 text-earth-muted text-xs mt-2">
               <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Loading topology…
             </p>
@@ -628,7 +698,7 @@ export default function App() {
           {error && (
             <p className="text-earth-error text-xs mt-2 flex items-center justify-center gap-2">
               {error}
-              <button onClick={refresh} className="underline hover:no-underline font-semibold">
+              <button onClick={refresh} className="underline hover:no-underline font-semibold cursor-pointer">
                 Try again
               </button>
             </p>
@@ -646,9 +716,9 @@ export default function App() {
               <div className="text-center max-w-md px-6">
                 <div className="text-earth-text font-semibold mb-2">No services discovered yet</div>
                 <p className="text-earth-muted text-sm">
-                  The graph is built from real telemetry. Point a product at this platform's OTLP
-                  endpoint and send it traffic, or run endpoint discovery to explore its API
-                  surface.
+                  {isLocalInspector
+                    ? 'Send a request to your app to see its service on the graph.'
+                    : "The graph is built from real telemetry. Point a product at this platform's OTLP endpoint and send it traffic, or run endpoint discovery to explore its API surface."}
                 </p>
               </div>
             </div>
@@ -709,10 +779,10 @@ export default function App() {
                   onClick={(e) => {
                     if (!isClickable) return;
                     e.stopPropagation();
-                    setSelectedNodeId(node.id === selectedNodeId ? null : node.id);
+                    inspection.selectNode(node.id);
                   }}
-                  onMouseEnter={() => !selectedTraceId && setHoveredNodeId(node.id)}
-                  onMouseLeave={() => !selectedTraceId && setHoveredNodeId(null)}
+                  onMouseEnter={() => !selectedTraceId && inspection.hoverNode(node.id)}
+                  onMouseLeave={() => !selectedTraceId && inspection.hoverNode(null)}
                   className={`absolute w-48 p-4 rounded-2xl transition-all duration-500 ease-in-out z-10 ${
                     isClickable ? 'cursor-pointer' : 'cursor-default'
                   } ${!isHighlighted ? 'opacity-40 scale-95' : 'opacity-100 scale-100 hover:-translate-y-1.5'} ${
@@ -847,7 +917,7 @@ export default function App() {
                       <h3 className="font-bold text-earth-error flex items-center gap-1.5 text-sm">
                         <AlertCircle className="w-4 h-4" /> Errors recorded
                       </h3>
-                      <button onClick={() => setSelectedNodeId(null)} className="p-1 hover:bg-earth-error/10 rounded">
+                      <button onClick={() => inspection.deselectNode()} className="p-1 hover:bg-earth-error/10 rounded cursor-pointer">
                         <X className="w-3.5 h-3.5 text-earth-error" />
                       </button>
                     </div>
@@ -865,7 +935,7 @@ export default function App() {
                       <h3 className="font-bold text-earth-success flex items-center gap-1.5 text-sm">
                         <CheckCircle2 className="w-4 h-4" /> Clean execution
                       </h3>
-                      <button onClick={() => setSelectedNodeId(null)} className="p-1 hover:bg-earth-success/10 rounded">
+                      <button onClick={() => inspection.deselectNode()} className="p-1 hover:bg-earth-success/10 rounded cursor-pointer">
                         <X className="w-3.5 h-3.5 text-earth-success" />
                       </button>
                     </div>
@@ -967,19 +1037,79 @@ export default function App() {
                       'No Target Selected'
                     )}
                   </div>
+                  {replay.isExecuting && (
+                    <div className="text-xs text-earth-accent font-sans flex items-center gap-1.5 mt-1.5 animate-pulse">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      {replay.currentStepMessage || 'Executing diagnostics...'}
+                    </div>
+                  )}
                 </div>
                 <button
                   onClick={handleReplay}
-                  disabled={!selectedRequest || isReplaying}
-                  className="flex items-center gap-2 text-sm font-semibold text-earth-text hover:text-earth-accent disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  disabled={isLocalInspector || !selectedRequest || !replay.canReplay}
+                  title={isLocalInspector ? 'Replay is available for requests captured by the standalone platform' : undefined}
+                  className="flex items-center gap-2 text-sm font-semibold text-earth-text hover:text-earth-accent disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
                   <Play className="w-4 h-4" />
-                  {isReplaying ? 'Executing…' : 'Run Diagnostics'}
+                  {replay.isExecuting ? 'Executing…' : 'Run Diagnostics'}
                 </button>
               </div>
 
+              {/* Explicit Replay Comparison Telemetry Bar */}
+              {replay.comparison && (
+                <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-earth-base rounded-lg border border-earth-border text-xs">
+                  {replay.comparison.durationDeltaMs !== null && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono font-bold ${
+                        replay.comparison.durationDeltaMs > 0
+                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                          : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                      }`}
+                    >
+                      Delta: {replay.comparison.durationDeltaMs >= 0 ? '+' : ''}
+                      {replay.comparison.durationDeltaMs}ms
+                      {replay.comparison.durationPercentageDelta !== null &&
+                        ` (${replay.comparison.durationDeltaMs >= 0 ? '+' : ''}${replay.comparison.durationPercentageDelta}%)`}
+                    </span>
+                  )}
+
+                  {replay.comparison.statusMatch !== null && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono font-bold ${
+                        replay.comparison.statusMatch
+                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          : 'bg-rose-100 text-rose-900 border border-rose-300'
+                      }`}
+                    >
+                      Status: {replay.comparison.originalStatusCode ?? '—'} → {replay.comparison.replayStatusCode ?? '—'}{' '}
+                      {replay.comparison.statusMatch ? '(match)' : '(diverged)'}
+                    </span>
+                  )}
+
+                  {replay.comparison.bodyMatch !== null && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono font-medium ${
+                        replay.comparison.bodyMatch
+                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          : 'bg-amber-100 text-amber-900 border border-amber-300'
+                      }`}
+                    >
+                      {replay.comparison.bodyMatch ? 'Body Matched' : 'Body Diverged'}
+                    </span>
+                  )}
+
+                  <button
+                    onClick={handleCopyLog}
+                    className="ml-auto inline-flex items-center gap-1 text-xs text-earth-muted hover:text-earth-text font-medium cursor-pointer"
+                  >
+                    {copiedLog ? <Check className="w-3.5 h-3.5 text-earth-success" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedLog ? 'Copied' : 'Copy Diagnostics'}
+                  </button>
+                </div>
+              )}
+
               <div className="flex-1 min-h-0 rounded-lg bg-earth-terminal text-white/90 p-4 font-mono text-xs overflow-auto whitespace-pre-wrap">
-                {replayLog || <span className="text-earth-muted italic">Waiting for execution command...</span>}
+                {replay.replayLog || <span className="text-earth-muted italic">Waiting for execution command...</span>}
               </div>
             </div>
           )}

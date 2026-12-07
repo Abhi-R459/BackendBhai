@@ -305,4 +305,41 @@ export type WSEvent = {
         code: string;
     };
 };
+export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
+export interface ConnectionStateMachine {
+    status: ConnectionStatus;
+    connectedAt: number | null;
+    reconnectAttempts: number;
+    nextRetryMs: number;
+    lastPingLatencyMs: number | null;
+}
+export type ReplayExecutionStatus = 'idle' | 'ready' | 'validating' | 'executing' | 'comparing' | 'completed' | 'failed';
+export interface ReplayStateMachine {
+    status: ReplayExecutionStatus;
+    activeTraceId: string | null;
+    startedAt: number | null;
+    completedAt: number | null;
+    currentStepMessage: string | null;
+}
+export type InspectionMode = 'global' | 'trace_loading' | 'trace_inspecting' | 'node_inspecting';
+export interface InspectionStateMachine {
+    mode: InspectionMode;
+    selectedTraceId: string | null;
+    selectedNodeId: string | null;
+    hoveredNodeId: string | null;
+    hasTracePath: boolean;
+}
+export type TopologyStatus = 'idle' | 'loading' | 'empty' | 'ready' | 'refreshing' | 'error';
+export interface TopologyStateMachine {
+    status: TopologyStatus;
+    nodeCount: number;
+    edgeCount: number;
+    lastSyncedAt: number | null;
+}
+export type DbHealthStatus = 'initializing' | 'connected' | 'disconnected' | 'standalone';
+export interface DbHealthStateMachine {
+    status: DbHealthStatus;
+    lastCheckedAt: number;
+    reconnectAttempts: number;
+}
 //# sourceMappingURL=types.d.ts.map

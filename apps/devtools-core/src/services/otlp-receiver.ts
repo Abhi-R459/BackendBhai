@@ -1,9 +1,8 @@
-import { TraceRepository } from '../db/repositories/trace-repository.js';
+import { pool, requireDb } from '../db/connection.js';
+import { TraceRepository, type StoredTraceSummary } from '../db/repositories/trace-repository.js';
 import { redactSpanAttributes, redactHeaders, redactBody } from './redactor.js';
 import { wsHandler } from '../ws/handler.js';
 import { recordObservedEndpoints } from './discovery.js';
-
-const repo = new TraceRepository();
 
 // Trace/span ids reach us in three encodings and must all land as hex:
 //  - OTLP/JSON (what the Collector sends with encoding: json) uses HEX already
@@ -62,8 +61,6 @@ export class OtlpReceiver {
           
           const startTimeMs = nanosToMillis(s.startTimeUnixNano);
           const endTimeMs = nanosToMillis(s.endTimeUnixNano);
-          const durationMs = endTimeMs - startTimeMs;
-
           const attributes: any = {};
           for (const attr of s.attributes || []) {
             attributes[attr.key] = attr.value?.stringValue ?? attr.value?.intValue ?? attr.value?.boolValue;
@@ -77,9 +74,8 @@ export class OtlpReceiver {
 
           const status = s.status?.code === 2 ? 'error' : 'ok';
           // Support both new (http.request.method) and old (http.method) semconv
-          const statusCode = attributes['http.response.status_code']
-            ? parseInt(attributes['http.response.status_code'], 10)
-            : (attributes['http.status_code'] ? parseInt(attributes['http.status_code'], 10) : null);
+          const httpStatus = Number(attributes['http.response.status_code'] ?? attributes['http.status_code']);
+          const statusCode = Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : null;
           const method = attributes['http.request.method'] || attributes['http.method'];
           const path = attributes['url.path'] || attributes['http.target'] || attributes['http.route'];
 
@@ -108,52 +104,50 @@ export class OtlpReceiver {
             order: 0  // Computed later
           });
 
-          if (!parentSpanId || spanType === 'server') {
-             if (!tracesMap.has(traceId)) {
-                tracesMap.set(traceId, {
-                  id: traceId,
-                  is_root: !parentSpanId,
-                  name: s.name,
-                  root_service: serviceName,
-                  start_time: startTimeMs,
-                  end_time: endTimeMs,
-                  status,
-                  method,
-                  path,
-                  status_code: statusCode,
-                  request_headers: redactHeaders(attributes['custom.http.request.headers'] ? JSON.parse(attributes['custom.http.request.headers']) : {}),
-                  request_body: redactBody(attributes['custom.http.request.body']),
-                  response_headers: redactHeaders(attributes['custom.http.response.headers'] ? JSON.parse(attributes['custom.http.response.headers']) : {}),
-                  response_body: redactBody(attributes['custom.http.response.body']),
-                  response_size: 0,
-                  services: new Set<string>([serviceName]),
-                  metadata: {}
-                });
-             } else {
-                const existing = tracesMap.get(traceId);
-                existing.services.add(serviceName);
-                if (!parentSpanId) {
-                  existing.is_root = true;
-                  existing.root_service = serviceName;
-                  existing.name = s.name;
-                  existing.start_time = Math.min(existing.start_time, startTimeMs);
-                  existing.end_time = Math.max(existing.end_time, endTimeMs);
-                  if (status === 'error') existing.status = 'error';
-                  if (method) existing.method = method;
-                  if (path) existing.path = path;
-                  if (statusCode) existing.status_code = statusCode;
-                }
-             }
-          } else {
-             const existing = tracesMap.get(traceId);
-             if (existing) {
-               existing.services.add(serviceName);
-               if (status === 'error') existing.status = 'error';
-             }
+          const summaryPriority = !parentSpanId ? 2 : spanType === 'server' ? 1 : 0;
+          const trace = tracesMap.get(traceId) ?? {
+            id: traceId,
+            start_time: startTimeMs,
+            end_time: endTimeMs,
+            status: 'ok',
+            services: new Set<string>(),
+            summary_priority: -1
+          };
+          trace.start_time = Math.min(trace.start_time, startTimeMs);
+          trace.end_time = Math.max(trace.end_time, endTimeMs);
+          trace.services.add(serviceName);
+          if (status === 'error') trace.status = 'error';
+          if (summaryPriority > trace.summary_priority) {
+            Object.assign(trace, {
+              summary_priority: summaryPriority,
+              name: s.name,
+              root_service: serviceName,
+              method,
+              path,
+              status_code: statusCode,
+              request_headers: redactHeaders(attributes['custom.http.request.headers']),
+              request_body: redactBody(attributes['custom.http.request.body']),
+              response_headers: redactHeaders(attributes['custom.http.response.headers']),
+              response_body: redactBody(attributes['custom.http.response.body']),
+              response_size: 0
+            });
           }
+          tracesMap.set(traceId, trace);
 
-          const peerTarget = attributes['server.address'] || attributes['net.peer.name'];
-          if (spanType === 'client' && peerTarget) {
+          let peerTarget = attributes['server.address'] || attributes['net.peer.name'];
+
+          if (spanType === 'client') {
+            // Fallbacks if network address isn't provided by the specific instrumentation
+            if (!peerTarget) {
+              if (attributes['db.system']) {
+                peerTarget = attributes['db.name'] ? `${attributes['db.system']}:${attributes['db.name']}` : attributes['db.system'];
+              } else if (attributes['messaging.system']) {
+                peerTarget = attributes['messaging.system'];
+              } else {
+                peerTarget = 'external-service';
+              }
+            }
+
             // Prefer bare service names (net.peer.name = 'auth-service') over host:port
             // ('auth-service:3001') so targets always match entries in the services table.
             const dbSystem = attributes['db.system'];
@@ -182,7 +176,7 @@ export class OtlpReceiver {
                  service_name: serviceName,
                  level: logAttrs['level'] || (event.name === 'exception' ? 'error' : 'info'),
                  message: logAttrs['message'] || event.name,
-                 attributes: logAttrs,
+                 attributes: redactSpanAttributes(logAttrs),
                  timestamp: logTimeMs
                });
             }
@@ -191,10 +185,8 @@ export class OtlpReceiver {
       }
     }
 
-    const tracesToInsert = Array.from(tracesMap.values()).map(t => ({
-      ...t,
-      services: Array.from(t.services)
-    }));
+    if (tracesMap.size === 0) return;
+    requireDb();
 
     // Register ALL services (including dependency targets) BEFORE inserting traces/spans,
     // otherwise service_dependencies FK constraints can fail and drop the whole batch.
@@ -209,16 +201,29 @@ export class OtlpReceiver {
         serviceKinds.set(dep.target, dep.targetKind === 'http' ? 'external' : dep.targetKind);
       }
     }
-    await repo.upsertServices(Array.from(serviceKinds, ([name, kind]) => ({ name, kind })));
-
-    for (const trace of tracesToInsert) {
-       await repo.insertTrace(trace);
-       wsHandler.broadcastNewRequest(trace);
+    const client = await pool.connect();
+    const repo = new TraceRepository(client);
+    const summaries: StoredTraceSummary[] = [];
+    try {
+      await client.query('BEGIN');
+      // Acquire overlapping locks in a consistent order across concurrent exports.
+      await repo.upsertServices([...serviceKinds.keys()].sort().map(name => ({ name, kind: serviceKinds.get(name) })));
+      for (const id of [...tracesMap.keys()].sort()) {
+        const trace = tracesMap.get(id);
+        summaries.push(await repo.insertTrace({ ...trace, services: [...trace.services] }));
+      }
+      await repo.insertSpans(allSpans);
+      await repo.insertLogEvents(allLogs);
+      await repo.upsertDependencies([...dependencies.keys()].sort().map(key => dependencies.get(key)!));
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
-    
-    await repo.insertSpans(allSpans);
-    await repo.insertLogEvents(allLogs);
-    await repo.upsertDependencies(Array.from(dependencies.values()));
+
     await recordObservedEndpoints(observedEndpoints);
+    for (const summary of summaries) wsHandler.broadcastNewRequest(summary);
   }
 }

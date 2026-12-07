@@ -2,14 +2,22 @@
   "name": "@backendbhai/devtools-core",
   "version": "0.1.0",
   "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist", "proto"],
+  "exports": {
+    ".": "./dist/index.js"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "dev:standalone": "cross-env NO_DB=1 tsx watch src/index.ts",
-    "build": "tsc && copyfiles -u 2 src/db/migrations/*.sql dist/db/migrations",
+    "build": "tsc && copyfiles -u 3 \"src/db/migrations/*.sql\" dist/db/migrations",
+    "prepack": "npm run build && npm --prefix ../devtools-ui run build -- --outDir ../devtools-core/dist/public --emptyOutDir",
     "start": "node dist/index.js",
     "test": "vitest run",
     "seed": "tsx src/fixtures/seed.ts"
   },
+  "publishConfig": { "access": "public" },
   "dependencies": {
     "@fastify/cors": "^9.0.1",
     "@fastify/static": "^7.0.1",
@@ -19,6 +27,7 @@
     "dotenv": "^16.4.5",
     "fastify": "^4.26.1",
     "pg": "^8.11.3",
+    "pg-mem": "^3.0.14",
     "protobufjs": "^8.8.0"
   },
   "devDependencies": {

@@ -1,15 +1,44 @@
 # BackendBhai
 
-> **Chrome DevTools for backend systems.**
+> **Inspect backend requests in your browser.**
 
-BackendBhai is a local-first observability platform. It captures every request that
-flows through your backend and presents it as one interactive execution story — every
-service hop, database query, external API call and its real timing, in a single browser
-tab.
+BackendBhai pairs a local Node.js request inspector with a standalone OpenTelemetry
+platform. Both use the System Topology Graph dashboard. The local inspector shows
+incoming requests as they happen. The standalone platform records traces and maps
+dependencies from the spans your services export.
 
-It is a **standalone platform**, not part of any one application. It monitors products.
-This repository ships one example product (a simulated e-commerce store) so you have
-something to look at on day one, but the platform itself knows nothing about it.
+## Install the Node.js inspector
+
+Use **Node.js 20 or newer** and npm. Open a terminal in your app's directory, next
+to its `package.json`. Install the prebuilt package from the public GitHub release.
+[BackendBhai v0.1.1 release](https://github.com/sameer-codes-ai/BackendBhai/releases/tag/maybeWorking)
+
+```sh
+npm install --save-dev "https://github.com/sameer-codes-ai/BackendBhai/releases/download/maybeWorking/backendbhai-instrument-0.1.1.tgz"
+```
+
+Prefix your usual start command with `npx backendbhai`.
+
+| Your usual command | With BackendBhai |
+| --- | --- |
+| `npm run dev` | `npx backendbhai npm run dev` |
+| `npm start` | `npx backendbhai npm start` |
+| `node server.js` | `npx backendbhai node server.js` |
+
+1. Open the **Inspector** URL printed in your terminal, such as `http://127.0.0.1:54321`.
+2. Send a request to your app on **its usual port** through its frontend, browser, or API client.
+3. Select the request in the dashboard sidebar to highlight its service and see its HTTP status and duration.
+
+Version 0.1.1 shows pending, completed, and aborted requests and keeps the most recent
+500 in memory for each session. The inspector captures request paths, methods, status
+codes, and timings. Local graph nodes represent observed services. For downstream
+HTTP and database dependencies, send instrumented spans to the
+[standalone collector](#connecting-your-own-product).
+See the [package configuration](packages/instrumentation/README.md#configuration)
+to choose a port or set the service name.
+
+If your terminal already has an OTLP endpoint configured, set `BACKENDBHAI_EMBEDDED=true`
+before starting the app to open the local inspector.
 
 ---
 
@@ -17,7 +46,7 @@ something to look at on day one, but the platform itself knows nothing about it.
 
 1. [How it works](#how-it-works)
 2. [Prerequisites](#prerequisites)
-3. [Quick start](#quick-start)
+3. [Standalone quick start](#standalone-quick-start)
 4. [Step-by-step setup](#step-by-step-setup)
 5. [Verifying your install](#verifying-your-install)
 6. [Every port and URL](#every-port-and-url)
@@ -34,9 +63,10 @@ something to look at on day one, but the platform itself knows nothing about it.
 
 ## How it works
 
-Your services emit OpenTelemetry traces. A collector receives them and forwards them to
-the BackendBhai server, which stores them in Postgres and serves both the REST API and
-the UI on a single port.
+For the standalone platform, instrumented services emit OpenTelemetry traces. A
+collector forwards them to the BackendBhai server, which stores them in PostgreSQL
+and serves the dashboard and API on a single port. The included ArrayMart demo lets
+you explore a multi-service topology from your machine.
 
 ```
    YOUR PRODUCT (any language, anywhere)
@@ -61,13 +91,13 @@ the UI on a single port.
               Your browser
 ```
 
-Everything runs on your machine. No cloud, no SaaS, no account.
+The default Docker Compose stack runs on your machine.
 
 ---
 
 ## Prerequisites
 
-Install these three things first. The versions matter.
+Install these tools to build and run the standalone platform or ArrayMart demo.
 
 | Tool | Version | How to check | Where to get it |
 |------|---------|--------------|-----------------|
@@ -86,7 +116,7 @@ docker --version && node --version && pnpm --version
 
 ---
 
-## Quick start
+## Standalone quick start
 
 If you just want it running and you have the prerequisites above:
 
@@ -123,8 +153,7 @@ cd BackendBhai
 
 ### Step 2 — Install dependencies
 
-This is a pnpm **monorepo**: one `pnpm install` at the root installs every package.
-Do not run `npm install`, and do not install inside subfolders.
+From the BackendBhai repository root, `pnpm install` installs every workspace package.
 
 ```bash
 pnpm install
@@ -303,8 +332,8 @@ curl -X POST http://localhost:3000/api/simulation/reset
 
 ## Connecting your own product
 
-BackendBhai monitors anything that speaks OpenTelemetry — any language, any framework.
-The demo store is just one example.
+Use the standalone platform to inspect traces from services that export OpenTelemetry.
+It builds its topology from the dependencies recorded in those spans.
 
 ### Step 1 — Run the platform alone
 
@@ -314,29 +343,35 @@ docker compose up -d --build
 
 ### Step 2 — Point your application at the collector
 
-BackendBhai does not need a special SDK. Use the standard OpenTelemetry SDK for your
-language and set two environment variables:
+Configure your OpenTelemetry trace exporter to send OTLP to `http://localhost:4318`
+(HTTP) or `localhost:4317` (gRPC). Give each instrumented service a distinct
+`OTEL_SERVICE_NAME` so its spans group under the right node. For an app running on
+another machine, use a collector address it can reach.
+
+For Node.js, [install the release package](#install-the-nodejs-inspector), then run
+your app with the collector endpoint set. In Bash:
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
-OTEL_SERVICE_NAME=my-service
+export BACKENDBHAI_EMBEDDED=false
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+export OTEL_SERVICE_NAME=my-service
+npx backendbhai npm run dev
 ```
 
-For a Node.js service, this repository ships a ready-made helper:
+In PowerShell:
 
-```bash
-node --import ./lib/telemetry/preload.mjs dist/index.js
+```powershell
+$env:BACKENDBHAI_EMBEDDED = 'false'
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = 'http://localhost:4318'
+$env:OTEL_SERVICE_NAME = 'my-service'
+npx backendbhai npm run dev
 ```
 
-with:
+For other runtimes, configure tracing with the official OpenTelemetry guide for your
+language. [Python](https://opentelemetry.io/docs/languages/python/) · [Java agent](https://opentelemetry.io/docs/zero-code/java/agent/) · [Go](https://opentelemetry.io/docs/languages/go/)
 
-```bash
-SERVICE_NAME=my-service
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
-```
-
-Send traffic through your app, then open <http://localhost:4001>. Services, dependencies,
-node types and latencies all appear on their own — nothing is configured by hand.
+Send traffic to your application, then open <http://localhost:4001> and select a trace
+to inspect its recorded services, dependencies, and timing.
 
 ### Step 3 (optional) — Tell the platform where your product lives
 
@@ -656,126 +691,3 @@ These are enforced, not aspirational. They are why you can trust what the UI sho
 ## License
 
 Hackathon project — not licensed for production use.
-
----
-
-## Analyzing Any External Project
-
-BackendBhai is a language-agnostic observability platform. It does not require proprietary SDKs to monitor your project; instead, it relies entirely on the open standard **OpenTelemetry (OTEL)**. 
-
-If your application can emit standard OpenTelemetry traces, BackendBhai can analyze it. This guide covers how to instrument any project and connect it to BackendBhai.
-
-### Step 1: Run BackendBhai
-
-Before instrumenting your application, ensure BackendBhai's platform is running. It will expose an OpenTelemetry Collector on your machine.
-
-1. Clone and build the BackendBhai repository.
-2. Start the core platform (without the demo products):
-   ```bash
-   docker compose up -d --build postgres redis devtools-core otel-collector
-   ```
-3. BackendBhai is now listening for traces on:
-   - **HTTP (OTLP):** `http://localhost:4318`
-   - **gRPC (OTLP):** `localhost:4317`
-
-### Step 2: Instrument Your Project
-
-You need to add OpenTelemetry auto-instrumentation to your project. Auto-instrumentation automatically tracks API requests, database queries, and external HTTP calls without requiring you to manually write tracing code.
-
-Choose your language below:
-
-#### 🟢 Node.js (Express, Fastify, NestJS)
-
-1. **Install dependencies:**
-   ```bash
-   npm install @opentelemetry/sdk-node @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-trace-otlp-http
-   ```
-2. **Create `telemetry.js` in your project root:**
-   ```javascript
-   const { NodeSDK } = require('@opentelemetry/sdk-node');
-   const { getNodeAutoInstrumentations } = require('@opentelemetry/auto-instrumentations-node');
-   const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
-
-   const sdk = new NodeSDK({
-     traceExporter: new OTLPTraceExporter(),
-     instrumentations: [getNodeAutoInstrumentations()]
-   });
-
-   sdk.start();
-   ```
-3. **Start your app by preloading the script:**
-   ```bash
-   node --require ./telemetry.js your-app.js
-   ```
-
-#### 🐍 Python (Django, FastAPI, Flask)
-
-1. **Install dependencies:**
-   ```bash
-   pip install opentelemetry-distro opentelemetry-exporter-otlp
-   ```
-2. **Install auto-instrumentation for your specific libraries:**
-   ```bash
-   opentelemetry-bootstrap -a install
-   ```
-3. **Start your app using the OTEL wrapper:**
-   ```bash
-   opentelemetry-instrument python your_app.py
-   ```
-   *(For uvicorn/fastapi, use `opentelemetry-instrument uvicorn main:app`)*
-
-#### ☕ Java (Spring Boot, Tomcat)
-
-1. **Download the OpenTelemetry Java Agent:**
-   ```bash
-   wget https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/latest/download/opentelemetry-javaagent.jar
-   ```
-2. **Start your app with the Java Agent attached:**
-   ```bash
-   java -javaagent:path/to/opentelemetry-javaagent.jar -jar your-app.jar
-   ```
-
-#### 🐹 Go
-
-For Go, OpenTelemetry requires slightly more manual setup since it's a compiled language. You will need to use `go.opentelemetry.io/otel` and standard instrumentation wrappers for your HTTP router (e.g., `net/http`, `gin`, `fiber`). Refer to the [official Go OpenTelemetry docs](https://opentelemetry.io/docs/languages/go/getting-started/).
-
-### Step 3: Configure the Connection
-
-Once your app is instrumented, you need to tell it **what its name is** and **where to send the data**. You do this via standard OpenTelemetry environment variables.
-
-Run your application with the following variables set:
-
-```bash
-# Give your application a recognizable name in the BackendBhai topology graph
-export OTEL_SERVICE_NAME="my-awesome-project"
-
-# Point to BackendBhai's OpenTelemetry Collector (Default HTTP port is 4318)
-export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
-
-# Start your application here...
-```
-
-> **Note on Remote Deployments:** If your project is deployed on a remote server (e.g., AWS, Vercel) and BackendBhai is running locally on your laptop, `localhost:4318` will not work. You must expose your BackendBhai collector to the internet (e.g., via `ngrok`) or set the endpoint to your machine's public IP address.
-
-### Step 4: Analyze Your APIs!
-
-1. Open BackendBhai in your browser at **http://localhost:4001**.
-2. Trigger some traffic in your application (click around the UI, send Postman requests, run automated tests).
-3. Watch the traces stream into BackendBhai in real-time. The platform will automatically reverse-engineer your APIs, draw a topology map, and show you exact latency breakdowns (Self Time vs. Total Time) for every endpoint and database query.
-
-### Optional: Proactive API Discovery
-
-BackendBhai doesn't just passively wait for traffic; it can proactively map your APIs if you provide an OpenAPI (Swagger) spec.
-
-If your project has an OpenAPI spec, tell BackendBhai about it:
-
-```bash
-curl -X POST http://localhost:4001/api/v1/discovery/openapi \
-  -H "Content-Type: application/json" \
-  -d '{
-        "serviceName": "my-awesome-project", 
-        "specUrl": "http://localhost:3000/openapi.json"
-      }'
-```
-
-BackendBhai will ingest all your endpoints and make them available for the **Endpoint Probing** feature inside the UI, allowing you to instantly test and analyze endpoints that haven't received natural traffic yet.

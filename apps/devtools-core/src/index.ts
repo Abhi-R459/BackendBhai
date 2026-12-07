@@ -1,27 +1,58 @@
 import fastifyWebsocket from '@fastify/websocket';
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import cors from '@fastify/cors';
 import { runMigrations } from './db/migrate.js';
-import { pool, isDbAvailable } from './db/connection.js';
-
-const fastify = Fastify({ logger: true });
+import { pool, isDbAvailable, isStandalone, setDbAvailable } from './db/connection.js';
 
 // Deployment details belong in the environment, not in the bundle.
 const PORT = Number(process.env.PORT || 4001);
 const HOST = process.env.HOST || '0.0.0.0';
 
 import { fileURLToPath } from 'url';
+import { existsSync } from 'node:fs';
 import path from 'path';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export async function buildServer() {
+export { runMigrations } from './db/migrate.js';
+
+export async function initializeDatabase(server: FastifyInstance) {
+  if (isStandalone) return;
+
+  let retry: NodeJS.Timeout | undefined;
+  let closed = false;
+  server.addHook('onClose', async () => {
+    closed = true;
+    clearTimeout(retry);
+  });
+
+  const migrate = async () => {
+    try {
+      await runMigrations();
+      setDbAvailable(true);
+    } catch (err) {
+      setDbAvailable(false);
+      if (!closed) {
+        server.log.warn({ err }, 'Telemetry database initialization failed. Retrying in 5 seconds.');
+        retry = setTimeout(migrate, 5000);
+        retry.unref();
+      }
+    }
+  };
+  await migrate();
+}
+
+export async function buildServer(options: Pick<FastifyServerOptions, 'serverFactory'> = {}) {
+  const fastify = Fastify({ logger: true, ...options });
   await fastify.register(cors, { origin: '*' });
 
   fastify.get('/health', async (request, reply) => {
-    if (!isDbAvailable()) {
+    if (isStandalone) {
       return { status: 'ok', version: '0.1.0', mode: 'standalone', database: 'unavailable' };
+    }
+    if (!isDbAvailable()) {
+      return reply.status(503).send({ status: 'error', database: 'unavailable' });
     }
     try {
       await pool.query('SELECT 1');
@@ -41,10 +72,11 @@ export async function buildServer() {
   fastify.register(import('./routes/discovery.js'));
   fastify.register(import('./routes/config.js'));
 
-  fastify.register(import('@fastify/static').then(m => m.default), {
-    root: path.join(__dirname, '../../devtools-ui/dist'),
-    prefix: '/'
-  });
+  const workspaceUi = path.join(__dirname, '../../devtools-ui/dist');
+  const uiRoot = existsSync(workspaceUi) ? workspaceUi : path.join(__dirname, 'public');
+  if (existsSync(uiRoot)) {
+    fastify.register(import('@fastify/static').then(m => m.default), { root: uiRoot });
+  }
 
   return fastify;
 }
@@ -52,11 +84,7 @@ export async function buildServer() {
 const start = async () => {
   try {
     const server = await buildServer();
-    try {
-      await runMigrations();
-    } catch (err) {
-      console.warn('Telemetry database unavailable — API will report 503 until it is reachable.');
-    }
+    await initializeDatabase(server);
     await server.listen({ port: PORT, host: HOST });
     console.log(`BackendBhai platform listening on http://${HOST}:${PORT}`);
   } catch (err) {

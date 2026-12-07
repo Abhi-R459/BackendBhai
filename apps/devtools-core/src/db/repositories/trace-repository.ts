@@ -1,6 +1,20 @@
-import { pool } from '../connection.js';
+import type { PoolClient } from 'pg';
+
+export interface StoredTraceSummary {
+  id: string;
+  method: string | null;
+  path: string | null;
+  status_code: number | null;
+  duration_ms: string;
+  start_time: string;
+  services: string[];
+  root_service: string;
+  status: string;
+}
 
 export class TraceRepository {
+  constructor(private readonly client: PoolClient) {}
+
   /**
    * A trace is written once per batch that mentions it, and the collector batches on a
    * timer, so the same trace arrives repeatedly and out of order. The entry point's span
@@ -8,61 +22,42 @@ export class TraceRepository {
    * writer won and a 5s POST /api/orders was permanently recorded as whatever downstream
    * span happened to export first — typically an 8ms /auth/verify.
    *
-   * Identity therefore belongs to the root span and only the root span. Everything else
-   * merges: the window widens, the service list unions, and an error anywhere makes the
-   * trace an error.
+   * A child span can establish a provisional summary, then a server or root span
+   * can replace it. The time window, service list, and error status always merge.
    */
   async insertTrace(trace: any) {
+    const replaceSummary = '(EXCLUDED.summary_priority > traces.summary_priority OR EXCLUDED.summary_priority = 2)';
     const query = `
       INSERT INTO traces (
         id, name, root_service, start_time, end_time, status, method, path, status_code,
-        request_headers, request_body, response_headers, response_body, response_size, services, metadata
+        request_headers, request_body, response_headers, response_body, response_size, services, summary_priority
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       ON CONFLICT (id) DO UPDATE SET
-        name             = CASE WHEN $17 THEN EXCLUDED.name             ELSE traces.name             END,
-        root_service     = CASE WHEN $17 THEN EXCLUDED.root_service     ELSE traces.root_service     END,
-        method           = CASE WHEN $17 THEN EXCLUDED.method           ELSE traces.method           END,
-        path             = CASE WHEN $17 THEN EXCLUDED.path             ELSE traces.path             END,
-        status_code      = CASE WHEN $17 THEN EXCLUDED.status_code      ELSE traces.status_code      END,
-        request_headers  = CASE WHEN $17 THEN EXCLUDED.request_headers  ELSE traces.request_headers  END,
-        request_body     = CASE WHEN $17 THEN EXCLUDED.request_body     ELSE traces.request_body     END,
-        response_headers = CASE WHEN $17 THEN EXCLUDED.response_headers ELSE traces.response_headers END,
-        response_body    = CASE WHEN $17 THEN EXCLUDED.response_body    ELSE traces.response_body    END,
+        name             = CASE WHEN ${replaceSummary} THEN EXCLUDED.name             ELSE traces.name             END,
+        root_service     = CASE WHEN ${replaceSummary} THEN EXCLUDED.root_service     ELSE traces.root_service     END,
+        method           = CASE WHEN ${replaceSummary} THEN EXCLUDED.method           ELSE traces.method           END,
+        path             = CASE WHEN ${replaceSummary} THEN EXCLUDED.path             ELSE traces.path             END,
+        status_code      = CASE WHEN ${replaceSummary} THEN EXCLUDED.status_code      ELSE traces.status_code      END,
+        request_headers  = CASE WHEN ${replaceSummary} THEN EXCLUDED.request_headers  ELSE traces.request_headers  END,
+        request_body     = CASE WHEN ${replaceSummary} THEN EXCLUDED.request_body     ELSE traces.request_body     END,
+        response_headers = CASE WHEN ${replaceSummary} THEN EXCLUDED.response_headers ELSE traces.response_headers END,
+        response_body    = CASE WHEN ${replaceSummary} THEN EXCLUDED.response_body    ELSE traces.response_body    END,
+        summary_priority = GREATEST(traces.summary_priority, EXCLUDED.summary_priority),
         start_time = LEAST(traces.start_time, EXCLUDED.start_time),
         end_time   = GREATEST(traces.end_time, EXCLUDED.end_time),
         status     = CASE WHEN EXCLUDED.status = 'error' OR traces.status = 'error' THEN 'error' ELSE traces.status END,
         services   = ARRAY(SELECT DISTINCT unnest(traces.services || EXCLUDED.services))
+      RETURNING id, method, path, status_code, duration_ms, start_time, services, root_service, status
     `;
-    await pool.query(query, [
+    const { rows } = await this.client.query<StoredTraceSummary>(query, [
       trace.id, trace.name, trace.root_service, trace.start_time, trace.end_time, trace.status, trace.method, trace.path, trace.status_code,
-      trace.request_headers, trace.request_body, trace.response_headers, trace.response_body, trace.response_size, trace.services, trace.metadata,
-      trace.is_root === true
+      trace.request_headers, trace.request_body, trace.response_headers, trace.response_body, trace.response_size, trace.services, trace.summary_priority
     ]);
+    return rows[0];
   }
 
   async insertSpans(spans: any[]) {
     if (!spans || spans.length === 0) return;
-
-    // The collector batches on a timer, so a request's spans routinely split across
-    // batches and a batch can carry spans whose trace row was created by neither this
-    // batch nor an earlier one (a service's middleware spans arriving before its server
-    // span, for instance). Inserting those raises a foreign key violation that rejects
-    // the whole HTTP request, and the collector then drops every span in the batch as a
-    // permanent failure. Skip the orphans instead and keep the rest.
-    const traceIds = Array.from(new Set(spans.map((s) => s.trace_id)));
-    const { rows } = await pool.query(
-      'SELECT id FROM traces WHERE id = ANY($1::varchar[])',
-      [traceIds]
-    );
-    const known = new Set(rows.map((r: any) => r.id));
-    const insertable = spans.filter((s) => known.has(s.trace_id));
-
-    if (insertable.length < spans.length) {
-      console.warn(
-        `[OtlpReceiver] Skipped ${spans.length - insertable.length} span(s) whose trace has not been recorded yet.`
-      );
-    }
-    if (insertable.length === 0) return;
 
     const query = `
       INSERT INTO spans (
@@ -70,8 +65,8 @@ export class TraceRepository {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       ON CONFLICT (id) DO NOTHING
     `;
-    for (const span of insertable) {
-      await pool.query(query, [
+    for (const span of spans) {
+      await this.client.query(query, [
         span.id, span.trace_id, span.parent_span_id, span.service_name, span.operation_name, span.span_type, span.start_time, span.end_time, span.status, span.status_message, span.attributes, span.depth, span.order
       ]);
     }
@@ -85,7 +80,7 @@ export class TraceRepository {
       ON CONFLICT (trace_id, span_id, timestamp, message) DO NOTHING
     `;
     for (const log of logs) {
-      await pool.query(query, [
+      await this.client.query(query, [
         log.trace_id, log.span_id, log.service_name, log.level, log.message, log.attributes, log.timestamp
       ]);
     }
@@ -102,14 +97,14 @@ export class TraceRepository {
       ON CONFLICT (name) DO UPDATE SET
         last_seen = EXCLUDED.last_seen,
         kind = CASE
-          WHEN EXCLUDED.kind IN ('gateway', 'service') THEN EXCLUDED.kind
-          WHEN services.kind IN ('gateway', 'service') THEN services.kind
+          WHEN EXCLUDED.kind = 'gateway' OR services.kind = 'gateway' THEN 'gateway'
+          WHEN EXCLUDED.kind = 'service' OR services.kind = 'service' THEN 'service'
           ELSE COALESCE(EXCLUDED.kind, services.kind)
         END,
         request_count = services.request_count + 1
     `;
     for (const svc of services) {
-      await pool.query(query, [svc.name, svc.kind ?? null]);
+      await this.client.query(query, [svc.name, svc.kind ?? null]);
     }
   }
 
@@ -122,17 +117,7 @@ export class TraceRepository {
         request_count = service_dependencies.request_count + 1
     `;
     for (const dep of deps) {
-      // Defensive: skip dependencies referencing unknown services instead of
-      // failing (FK violation) and dropping the entire OTLP batch.
-      try {
-        await pool.query(query, [dep.source, dep.target, dep.type]);
-      } catch (err: any) {
-        if (err?.code === '23503') {
-          console.warn(`[TraceRepository] Skipping dependency with unknown service: ${dep.source} -> ${dep.target}`);
-          continue;
-        }
-        throw err;
-      }
+      await this.client.query(query, [dep.source, dep.target, dep.type]);
     }
   }
 }

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import protobuf from 'protobufjs';
 import type { Type as ProtobufType } from 'protobufjs';
 import { OtlpReceiver } from '../services/otlp-receiver.js';
+import { sendRepositoryError } from './errors.js';
 
 const receiver = new OtlpReceiver();
 
@@ -68,9 +69,8 @@ function makeHandler(fastify: FastifyInstance) {
       }
       await receiver.processOtlpTraces(payload);
       return reply.send({ partialSuccess: null });
-    } catch (err: any) {
-      fastify.log.error(err);
-      return reply.status(500).send({ error: 'Failed to process traces', detail: err.message });
+    } catch (err) {
+      return sendRepositoryError(fastify, reply, err, 'Failed to process traces');
     }
   };
 }

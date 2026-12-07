@@ -3,3 +3,5 @@ packages:
   - 'apps/*'
   - 'infrastructure/*'
   - 'services/*'
+allowBuilds:
+  protobufjs: set this to true or false
