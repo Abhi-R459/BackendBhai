@@ -5,6 +5,7 @@ import protobuf from 'protobufjs';
 import Fastify from 'fastify';
 import { buildServer } from '../src/index.js';
 import { pool } from '../src/db/connection.js';
+import { wsHandler } from '../src/ws/handler.js';
 
 // Real OTLP ids are fixed-width bytes on the wire; these are the W3C spec examples.
 const TRACE_ID_HEX = '0af7651916cd43dd8448eb211c80319c';
@@ -34,6 +35,8 @@ describe('OTLP binary protobuf ingestion', () => {
 
   beforeAll(async () => {
     querySpy = vi.spyOn(pool, 'query').mockResolvedValue({ rowCount: 1, rows: [{}] } as any);
+    vi.spyOn(pool, 'connect').mockImplementation((async () => ({ query: pool.query, release: vi.fn() })) as any);
+    vi.spyOn(wsHandler, 'broadcastNewRequest').mockImplementation(() => {});
     server = await buildServer();
 
     const ExportRequest = buildExportRequestType();
@@ -71,6 +74,7 @@ describe('OTLP binary protobuf ingestion', () => {
   });
 
   afterAll(async () => {
+    await server.close();
     vi.restoreAllMocks();
   });
 

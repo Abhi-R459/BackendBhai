@@ -1,4 +1,5 @@
 const SENSITIVE_HEADERS = ['authorization', 'cookie', 'x-api-key', 'x-auth-token'];
+const CAPTURED_HEADERS = new Set(['custom.http.request.headers', 'custom.http.response.headers']);
 const SENSITIVE_BODY_FIELDS = ['password', 'token', 'secret', 'credit_card', 'ssn'];
 
 function redactRecursive(obj: any): any {
@@ -22,6 +23,10 @@ export function redactSpanAttributes(attributes: Record<string, any>): Record<st
   if (!attributes) return {};
   const redacted = { ...attributes };
   for (const key of Object.keys(redacted)) {
+    if (CAPTURED_HEADERS.has(key)) {
+      redacted[key] = JSON.stringify(redactHeaders(redacted[key]));
+      continue;
+    }
     if (SENSITIVE_HEADERS.some(h => key.toLowerCase().includes(h))) {
       redacted[key] = '**REDACTED**';
     }
@@ -35,9 +40,12 @@ export function redactSpanAttributes(attributes: Record<string, any>): Record<st
   return redacted;
 }
 
-export function redactHeaders(headers: Record<string, any>): Record<string, any> {
-  if (!headers) return {};
-  const redacted = { ...headers };
+export function redactHeaders(headers: unknown): Record<string, any> {
+  if (typeof headers === 'string') {
+    try { headers = JSON.parse(headers); } catch { return {}; }
+  }
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return {};
+  const redacted: Record<string, any> = { ...headers };
   for (const key of Object.keys(redacted)) {
     if (SENSITIVE_HEADERS.some(h => key.toLowerCase().includes(h))) {
       redacted[key] = '**REDACTED**';
