@@ -10,6 +10,7 @@ export interface RequestSummary {
   services: string[];
   rootService: string;
   hasError: boolean;
+  state?: 'pending' | 'completed' | 'aborted';
 }
 
 export interface TopologyNode {
@@ -43,9 +44,9 @@ export interface TracePathStep {
   spanCount: number;
   errorCount: number;
   /** Wall-clock window for this service, including time awaiting downstream calls. */
-  totalDurationMs: number;
+  totalDurationMs: number | null;
   /** Time actually spent in this service, excluding downstream work. */
-  selfTimeMs: number;
+  selfTimeMs: number | null;
   status: 'ok' | 'error';
   order: number;
 }

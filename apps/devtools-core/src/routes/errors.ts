@@ -1,4 +1,5 @@
 import { FastifyInstance, FastifyReply } from 'fastify';
+import { isDatabaseUnavailableError } from '../db/connection.js';
 
 /**
  * Maps repository failures onto honest status codes. A missing telemetry store is a
@@ -11,10 +12,10 @@ export function sendRepositoryError(
   message: string
 ) {
   fastify.log.error(err);
-  if (err?.code === 'DB_UNAVAILABLE') {
+  if (isDatabaseUnavailableError(err)) {
     return reply.status(503).send({
       error: 'Telemetry store unavailable',
-      detail: 'No telemetry is being recorded. Connect a product and retry.'
+      detail: 'The telemetry database is unavailable. Retry once the database is reachable.'
     });
   }
   return reply.status(500).send({ error: message });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Globe, Server, Shield, Box, Database, CreditCard, Layers } from 'lucide-react';
 import {
   fetchTopology,
@@ -78,7 +78,7 @@ function computeLayers(nodes: TopologyNode[], edges: TopologyEdge[]): Record<str
     outgoing.get(e.source)!.push(e.target);
   }
 
-  const layer: Record<string, number> = {};
+  const layer: Record<string, number> = Object.create(null);
   const roots = Array.from(ids).filter((id) => (incoming.get(id) || 0) === 0);
   // A fully cyclic graph has no root; fall back to the first node so nothing is dropped.
   const queue = roots.length > 0 ? roots : Array.from(ids).slice(0, 1);
@@ -104,25 +104,41 @@ function computeLayers(nodes: TopologyNode[], edges: TopologyEdge[]): Record<str
   return layer;
 }
 
-export function useDynamicTopology() {
+export type TopologyStatus = 'idle' | 'loading' | 'empty' | 'ready' | 'refreshing' | 'error';
+
+export function useDynamicTopology(externalTracePath?: TracePathStep[] | null) {
   const [snapshot, setSnapshot] = useState<{ nodes: TopologyNode[]; edges: TopologyEdge[] }>({
     nodes: [],
     edges: []
   });
-  const [tracePath, setTracePath] = useState<TracePathStep[] | null>(null);
+  const [internalTracePath, setInternalTracePath] = useState<TracePathStep[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const refreshing = useRef(false);
+  const refreshQueued = useRef(false);
+
+  const activeTracePath = externalTracePath !== undefined ? externalTracePath : internalTracePath;
 
   const refresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setSnapshot(await fetchTopology());
-    } catch (err: any) {
-      setError(err?.message || 'Could not load topology');
-    } finally {
-      setLoading(false);
+    if (refreshing.current) {
+      refreshQueued.current = true;
+      return;
     }
+    refreshing.current = true;
+    setLoading(true);
+    do {
+      refreshQueued.current = false;
+      try {
+        setSnapshot(await fetchTopology());
+        setHasLoadedOnce(true);
+        setError(null);
+      } catch (err: any) {
+        setError(err?.message || 'Could not load topology');
+      }
+    } while (refreshQueued.current);
+    refreshing.current = false;
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -131,17 +147,26 @@ export function useDynamicTopology() {
 
   const selectTrace = useCallback(async (traceId: string | null) => {
     if (!traceId) {
-      setTracePath(null);
+      setInternalTracePath(null);
       return;
     }
     try {
       const result = await fetchTracePath(traceId);
-      setTracePath(result.path);
+      setInternalTracePath(result.path);
     } catch {
       // A trace whose spans have not landed yet simply has no overlay.
-      setTracePath(null);
+      setInternalTracePath(null);
     }
   }, []);
+
+  const status: TopologyStatus = useMemo(() => {
+    if (error) return 'error';
+    if (!hasLoadedOnce && loading) return 'loading';
+    if (hasLoadedOnce && loading) return 'refreshing';
+    if (hasLoadedOnce && snapshot.nodes.length === 0) return 'empty';
+    if (hasLoadedOnce && snapshot.nodes.length > 0) return 'ready';
+    return 'idle';
+  }, [error, hasLoadedOnce, loading, snapshot.nodes.length]);
 
   const { nodes, edges } = useMemo(() => {
     const layers = computeLayers(snapshot.nodes, snapshot.edges);
@@ -152,7 +177,7 @@ export function useDynamicTopology() {
     });
 
     const stepByService = new Map<string, TracePathStep>();
-    (tracePath || []).forEach((s) => stepByService.set(s.serviceName, s));
+    (activeTracePath || []).forEach((s) => stepByService.set(s.serviceName, s));
 
     const laidOut: GraphNode[] = snapshot.nodes.map((n) => {
       const layer = layers[n.id] ?? 0;
@@ -179,8 +204,8 @@ export function useDynamicTopology() {
         x: BASE_X + layer * X_SPACING,
         y: startY + index * Y_SPACING,
         icon: KIND_ICONS[n.kind || ''] || FALLBACK_ICON,
-        traceTotalMs: step?.totalDurationMs,
-        traceSelfMs: step?.selfTimeMs,
+        traceTotalMs: step?.totalDurationMs ?? undefined,
+        traceSelfMs: step?.selfTimeMs ?? undefined,
         traceStatus: step?.status
       };
     });
@@ -196,7 +221,19 @@ export function useDynamicTopology() {
     }));
 
     return { nodes: laidOut, edges: laidOutEdges };
-  }, [snapshot, tracePath]);
+  }, [snapshot, activeTracePath]);
 
-  return { nodes, edges, refresh, selectTrace, loading, error, hasTracePath: tracePath !== null };
+  return {
+    nodes,
+    edges,
+    refresh,
+    selectTrace,
+    loading,
+    error,
+    status,
+    isInitialLoading: status === 'loading',
+    isRefreshing: status === 'refreshing',
+    isEmpty: status === 'empty',
+    hasTracePath: activeTracePath !== null
+  };
 }

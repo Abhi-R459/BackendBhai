@@ -33,11 +33,14 @@ function detectServiceName(): string {
 }
 
 export function resolveConfig(): BackendBhaiConfig {
-  // Can be extended to read backendbhai.config.js later
+  const remoteEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  const embedded = process.env.BACKENDBHAI_EMBEDDED === 'true' ||
+    (process.env.BACKENDBHAI_EMBEDDED !== 'false' && !remoteEndpoint);
+
   return {
     serviceName: detectServiceName(),
-    port: parseInt(process.env.BACKENDBHAI_PORT || '4000', 10),
-    collectorPort: parseInt(process.env.BACKENDBHAI_COLLECTOR_PORT || '4318', 10),
-    embedded: process.env.BACKENDBHAI_EMBEDDED !== 'false',
+    port: Number(process.env.BACKENDBHAI_PORT || 0),
+    collectorPort: Number(process.env.BACKENDBHAI_COLLECTOR_PORT || 4318),
+    embedded,
   };
 }

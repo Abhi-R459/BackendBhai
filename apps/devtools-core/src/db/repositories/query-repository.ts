@@ -29,7 +29,10 @@ export class QueryRepository {
       values.push(method.toUpperCase());
     }
 
-    if (status) {
+    if (status === 'error' || status === 'ok') {
+      const hasError = `(status = 'error' OR COALESCE(status_code, 0) >= 400 OR error_count > 0)`;
+      conditions.push(status === 'error' ? hasError : `NOT ${hasError}`);
+    } else if (status) {
       const classMatch = status.match(/^([2345])xx$/i);
       if (classMatch) {
         const base = parseInt(classMatch[1], 10) * 100;
@@ -117,11 +120,11 @@ export class QueryRepository {
         method: row.method,
         path: row.path,
         statusCode: row.status_code,
-        durationMs: row.duration_ms,
+        durationMs: Number(row.duration_ms),
         timestamp: ts,
         services: row.services || [],
         rootService: row.root_service,
-        hasError: row.status_code >= 400 || row.error_count > 0
+        hasError: row.status_code >= 400 || row.status === 'error' || row.error_count > 0
       };
     });
 

@@ -4,6 +4,7 @@ import { SemanticResourceAttributes } from '@opentelemetry/semantic-conventions'
 import { getAutoInstrumentations } from './instrumentations';
 import { createExporter } from './exporter';
 import { resolveConfig } from './config';
+import { startEmbeddedBackend } from './embedded';
 
 let sdkInstance: NodeSDK | null = null;
 
@@ -14,14 +15,15 @@ export function startInstrumentation() {
 
   const config = resolveConfig();
 
-  // If embedded mode is enabled, we'd start the embedded collector here.
-  // We'll add embedded mode in Sprint 2. For now, we just log.
   if (config.embedded) {
-    console.log(`[BackendBhai] Instrumentation starting for "${config.serviceName}" (embedded mode placeholder)`);
-  } else {
-    console.log(`[BackendBhai] Instrumentation starting for "${config.serviceName}"`);
+    if (process.env.BACKENDBHAI_INSPECTOR_INGEST && process.env.BACKENDBHAI_INSPECTOR_TOKEN) return;
+    startEmbeddedBackend(config).catch((err: Error) => {
+      console.warn(`[BackendBhai] Local inspector unavailable: ${err.message}`);
+    });
+    return;
   }
 
+  console.log(`[BackendBhai] Instrumentation starting for "${config.serviceName}"`);
   const exporter = createExporter(config);
   
   sdkInstance = new NodeSDK({
@@ -29,7 +31,7 @@ export function startInstrumentation() {
       [SemanticResourceAttributes.SERVICE_NAME]: config.serviceName,
     }),
     traceExporter: exporter,
-    instrumentations: getAutoInstrumentations(config),
+    instrumentations: getAutoInstrumentations(),
   });
 
   try {

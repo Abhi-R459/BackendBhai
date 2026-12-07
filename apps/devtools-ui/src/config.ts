@@ -25,6 +25,8 @@ function resolveApiBase(): string {
 }
 
 export const API_BASE = resolveApiBase();
+export const isLocalInspector = typeof document !== 'undefined' &&
+  document.querySelector('meta[name="backendbhai-mode"]')?.getAttribute('content') === 'local';
 
 export function websocketUrl(path = '/ws'): string {
   const base = API_BASE || (typeof window !== 'undefined' ? window.location.origin : '');

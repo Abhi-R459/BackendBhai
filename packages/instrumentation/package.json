@@ -1,12 +1,19 @@
 {
   "name": "@backendbhai/instrument",
-  "version": "0.1.0",
-  "description": "Zero-config real-time backend observability",
+  "version": "0.1.1",
+  "description": "Local HTTP request inspector and OpenTelemetry instrumentation for Node.js",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "commonjs",
+  "files": ["bin", "dist"],
+  "bin": {
+    "backendbhai": "./bin/backendbhai.js"
+  },
   "scripts": {
     "build": "tsc",
+    "build:inspector": "npm run build && npm --prefix ../../apps/devtools-ui run build -- --outDir ../../packages/instrumentation/dist/public --emptyOutDir",
+    "prepack": "npm run build:inspector",
+    "test": "npm run build:inspector && node --test tests/local-inspector.test.cjs",
     "dev": "tsc -w"
   },
   "dependencies": {
@@ -15,7 +22,9 @@
     "@opentelemetry/exporter-trace-otlp-http": "^0.52.0",
     "@opentelemetry/resources": "^1.25.0",
     "@opentelemetry/sdk-node": "^0.52.0",
-    "@opentelemetry/semantic-conventions": "^1.25.0"
+    "@opentelemetry/semantic-conventions": "^1.25.0",
+    "@prisma/instrumentation": "^5.22.0",
+    "cross-spawn": "^7.0.6"
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
@@ -23,5 +32,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
