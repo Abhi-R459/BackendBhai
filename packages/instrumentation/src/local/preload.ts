@@ -9,7 +9,7 @@ const port = Number(endpoint?.match(/^http:\/\/127\.0\.0\.1:(\d{1,5})\/api\/loca
 
 if (endpoint && port > 0 && port <= 65535 &&
     token && /^[\da-f]{64}$/.test(token)) {
-  captureRequests(createPublisher(endpoint, token), resolveConfig().serviceName);
+  captureRequests(createPublisher(endpoint, token), resolveConfig().serviceName, () => port);
 }
 
 function createPublisher(target: string, token: string) {

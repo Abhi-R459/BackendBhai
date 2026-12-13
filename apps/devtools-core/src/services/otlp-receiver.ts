@@ -3,6 +3,7 @@ import { TraceRepository, type StoredTraceSummary } from '../db/repositories/tra
 import { redactSpanAttributes, redactHeaders, redactBody } from './redactor.js';
 import { wsHandler } from '../ws/handler.js';
 import { recordObservedEndpoints } from './discovery.js';
+import { dependencyTarget } from './dependency.js';
 
 // Trace/span ids reach us in three encodings and must all land as hex:
 //  - OTLP/JSON (what the Collector sends with encoding: json) uses HEX already
@@ -134,23 +135,10 @@ export class OtlpReceiver {
           }
           tracesMap.set(traceId, trace);
 
-          let peerTarget = attributes['server.address'] || attributes['net.peer.name'];
-
           if (spanType === 'client') {
-            // Fallbacks if network address isn't provided by the specific instrumentation
-            if (!peerTarget) {
-              if (attributes['db.system']) {
-                peerTarget = attributes['db.name'] ? `${attributes['db.system']}:${attributes['db.name']}` : attributes['db.system'];
-              } else if (attributes['messaging.system']) {
-                peerTarget = attributes['messaging.system'];
-              } else {
-                peerTarget = 'external-service';
-              }
-            }
-
-            // Prefer bare service names (net.peer.name = 'auth-service') over host:port
-            // ('auth-service:3001') so targets always match entries in the services table.
-            const dbSystem = attributes['db.system'];
+            const peerTarget = dependencyTarget(attributes);
+            redactedAttrs['backendbhai.target'] = peerTarget;
+            const dbSystem = attributes['db.system.name'] || attributes['db.system'];
             const messagingSystem = attributes['messaging.system'];
             // Kind comes from the semantic attributes the caller emitted, never from the name.
             const targetKind = dbSystem

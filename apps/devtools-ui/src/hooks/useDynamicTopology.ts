@@ -55,6 +55,8 @@ export interface GraphEdge extends TopologyEdge {
   id: string;
   /** True when this edge took part in the currently selected trace. */
   inSelectedTrace: boolean;
+  traceDurationMs?: number;
+  traceError?: boolean;
   status: 'healthy' | 'error';
 }
 
@@ -178,6 +180,9 @@ export function useDynamicTopology(externalTracePath?: TracePathStep[] | null) {
 
     const stepByService = new Map<string, TracePathStep>();
     (activeTracePath || []).forEach((s) => stepByService.set(s.serviceName, s));
+    const calls = (activeTracePath ?? []).flatMap(step =>
+      (step.calls ?? []).map(call => ({ ...call, source: step.serviceName }))
+    );
 
     const laidOut: GraphNode[] = snapshot.nodes.map((n) => {
       const layer = layers[n.id] ?? 0;
@@ -185,6 +190,8 @@ export function useDynamicTopology(externalTracePath?: TracePathStep[] | null) {
       const index = peers.indexOf(n.id);
       const startY = CENTER_Y - ((peers.length - 1) * Y_SPACING) / 2;
       const step = stepByService.get(n.id);
+      const received = calls.filter(call => call.target === n.id);
+      const externalStatus = received.some(call => call.status === 'error') ? 'error' : 'ok';
 
       // Roll up what the callers recorded, so uninstrumented dependencies still
       // report the load they are actually under.
@@ -204,21 +211,27 @@ export function useDynamicTopology(externalTracePath?: TracePathStep[] | null) {
         x: BASE_X + layer * X_SPACING,
         y: startY + index * Y_SPACING,
         icon: KIND_ICONS[n.kind || ''] || FALLBACK_ICON,
-        traceTotalMs: step?.totalDurationMs ?? undefined,
+        traceTotalMs: step?.totalDurationMs ?? (received.length === 1 ? received[0].durationMs : undefined) ?? undefined,
         traceSelfMs: step?.selfTimeMs ?? undefined,
-        traceStatus: step?.status
+        traceStatus: step?.status ?? (received.length ? externalStatus : undefined)
       };
     });
 
-    // An edge belongs to the selected trace when both of its endpoints appear in that
-    // trace. Derived from recorded participants rather than guessed from the URL.
-    const traceServices = new Set(stepByService.keys());
-    const laidOutEdges: GraphEdge[] = snapshot.edges.map((e) => ({
-      ...e,
-      id: `${e.source}->${e.target}`,
-      inSelectedTrace: traceServices.has(e.source) && traceServices.has(e.target),
-      status: e.errorCount > 0 ? 'error' : 'healthy'
-    }));
+    const laidOutEdges: GraphEdge[] = snapshot.edges.map(edge => {
+      const matching = calls.filter(call => call.source === edge.source && call.target === edge.target);
+      const source = stepByService.get(edge.source);
+      const target = stepByService.get(edge.target);
+      // Older servers only return the list of participating services.
+      const legacy = !!source && !source.calls && !!target;
+      return {
+        ...edge,
+        id: `${edge.source}->${edge.target}`,
+        inSelectedTrace: legacy || matching.length > 0,
+        traceDurationMs: (legacy ? target.totalDurationMs : matching.length === 1 ? matching[0].durationMs : undefined) ?? undefined,
+        traceError: legacy ? target.status === 'error' : matching.some(call => call.status === 'error'),
+        status: edge.errorCount > 0 ? 'error' : 'healthy'
+      };
+    });
 
     return { nodes: laidOut, edges: laidOutEdges };
   }, [snapshot, activeTracePath]);
