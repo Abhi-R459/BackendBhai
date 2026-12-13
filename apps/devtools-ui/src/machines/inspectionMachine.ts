@@ -136,7 +136,7 @@ export function inspectionReducer(
 export function useInspectionMachine(requests?: RequestSummary[]) {
   const [state, dispatch] = useReducer(inspectionReducer, initialInspectionState);
   const traceId = state.selectedTraceId;
-  const lifecycle = requests?.find(request => request.traceId === traceId)?.state;
+  const selected = requests?.find(request => request.traceId === traceId);
 
   useEffect(() => {
     if (!traceId) return;
@@ -150,7 +150,7 @@ export function useInspectionMachine(requests?: RequestSummary[]) {
       dispatch({ type: 'TRACE_PATH_ERROR', error: err?.message || 'Could not load execution path for trace' });
     });
     return () => { active = false; };
-  }, [traceId, lifecycle]);
+  }, [traceId, selected]);
 
   const selectTrace = useCallback((trace: RequestSummary | null) => {
     if (!trace || trace.traceId === traceId) dispatch({ type: 'DESELECT_TRACE' });

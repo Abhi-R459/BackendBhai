@@ -12,11 +12,33 @@ delete localEnv.BACKENDBHAI_EMBEDDED;
 delete localEnv.OTEL_EXPORTER_OTLP_ENDPOINT;
 delete localEnv.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
 const fixture = `
-  import { createServer } from 'node:http';
-  const server = createServer((req, res) => {
+  import { createServer, get } from 'node:http';
+  const inventory = createServer((req, res) => {
+    res.statusCode = req.url.startsWith('/missing') ? 404 : 200;
+    res.end('stock');
+  });
+  inventory.listen(0, '127.0.0.1');
+  const server = createServer(async (req, res) => {
     if (req.url === '/shutdown') {
+      inventory.close();
       res.end('bye', () => server.close());
       process.exitCode = 7;
+    } else if (req.url === '/local') {
+      const upstream = await fetch('http://127.0.0.1:' + server.address().port + '/internal');
+      res.end(await upstream.text());
+    } else if (req.url === '/checkout' || req.url === '/lookup') {
+      const url = 'http://127.0.0.1:' + inventory.address().port;
+      if (req.url === '/checkout') {
+        await Promise.all(['/stock', '/missing'].map(async path => {
+          await (await fetch(url + path + '?secret=private')).text();
+        }));
+      } else {
+        await new Promise(resolve => get(url + '/price?token=private', response => {
+          response.resume();
+          response.once('end', resolve);
+        }));
+      }
+      res.end('done');
     } else if (req.url.startsWith('/slow')) {
       const timer = setTimeout(() => res.end('slow'), 750);
       res.once('close', () => clearTimeout(timer));
@@ -120,6 +142,42 @@ test('CLI serves the topology dashboard and its live request data', { timeout: 1
     assert.equal((await fetch(target + '/error')).status, 500);
     assert.equal((await updates.next()).value.data.state, 'pending');
     assert.equal((await updates.next()).value.data.statusCode, 500);
+
+    await Promise.all(['/checkout', '/lookup'].map(path => fetch(target + path)));
+    let requests;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      requests = (await api('requests')).data;
+      if (requests.filter(req => req.state === 'completed' && req.callCount > 0).length === 2) break;
+      await delay(20);
+    }
+    const pathFor = async path => (await api('traces/' + requests.find(req => req.path === path).traceId + '/path')).path;
+    const checkout = await pathFor('/checkout');
+    const lookup = await pathFor('/lookup');
+    assert.deepEqual(checkout[0].calls.map(call => call.operation).sort(), ['GET /missing', 'GET /stock']);
+    assert.deepEqual(lookup[0].calls.map(call => call.operation), ['GET /price']);
+    assert.equal(lookup[0].calls[0].statusCode, 200);
+    assert.equal(checkout[0].calls.find(call => call.operation === 'GET /missing').statusCode, 404);
+    assert.equal(checkout.length, 2);
+    assert.equal(JSON.stringify([requests, checkout, lookup]).includes('private'), false);
+    const graph = (await api('topology')).data;
+    assert.equal(graph.nodes.length, 2);
+    assert.equal(graph.edges.length, 1);
+    assert.equal(graph.edges[0].source, checkout[0].serviceName);
+    assert.equal(graph.edges[0].target, checkout[1].serviceName);
+    assert.equal(graph.edges[0].requestCount, 3);
+    assert.equal(graph.edges[0].errorCount, 1);
+
+    await fetch(target + '/local');
+    for (let attempt = 0; attempt < 50; attempt++) {
+      requests = (await api('requests')).data;
+      if (requests.find(req => req.path === '/local')?.callCount) break;
+      await delay(20);
+    }
+    const local = await pathFor('/local');
+    assert.equal(local.length, 2);
+    const localGraph = (await api('topology')).data;
+    assert.ok(localGraph.edges.some(edge => edge.source === local[0].serviceName && edge.target === local[1].serviceName));
+    assert.equal(localGraph.nodes.find(node => node.id === local[1].serviceName).label, 'GET /internal');
 
     assert.equal(await (await fetch(target + '/shutdown')).text(), 'bye');
     target = undefined;

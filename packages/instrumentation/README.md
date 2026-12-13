@@ -1,14 +1,13 @@
 # BackendBhai Request Inspector
 
-Inspect live HTTP requests to your local Node.js backend. BackendBhai starts the System Topology Graph on `127.0.0.1` and prints its URL. Send a request to your app to see the service on the graph. Select a request in the sidebar to highlight its service and see the HTTP status and timing.
+Inspect live HTTP requests to your local Node.js backend. BackendBhai starts the System Topology Graph on `127.0.0.1` and prints its URL. Select a request in the sidebar to see each downstream HTTP call, its caller, status and timing.
 
-## Install from GitHub
+## Install from a local package
 
-From your Node.js app directory, install the published package and wrap your usual start
-command. [BackendBhai v0.1.1 release](https://github.com/sameer-codes-ai/BackendBhai/releases/tag/maybeWorking)
+From your Node.js app directory, install the tarball from the BackendBhai checkout and wrap your usual start command.
 
 ```sh
-npm install --save-dev "https://github.com/sameer-codes-ai/BackendBhai/releases/download/maybeWorking/backendbhai-instrument-0.1.1.tgz"
+npm install --save-dev "/path/to/BackendBhai/backendbhai-instrument-0.1.2.tgz"
 npx backendbhai npm run dev
 ```
 
@@ -27,11 +26,11 @@ npm pack
 From your Node.js app directory, install the generated tarball and wrap your usual start command:
 
 ```sh
-npm install --save-dev /path/to/backendbhai-instrument-0.1.1.tgz
+npm install --save-dev /path/to/backendbhai-instrument-0.1.2.tgz
 npx backendbhai node server.js
 ```
 
-The inspector shows pending, completed, and aborted HTTP requests, including error status codes. The session keeps the most recent 500 requests in memory. Capture includes the request path and excludes query strings, headers, and bodies. Node.js 20 or newer is required.
+The inspector tracks incoming Node HTTP requests and their outgoing calls through `http`, `https`, and Undici (including `fetch`). Services sharing a session can be linked across loopback connections. Other destinations appear by host and port. Calls appear when response headers arrive or a connection fails. The session keeps the most recent 500 requests and up to 256 calls per request in memory. Capture includes paths and excludes query strings, headers, and bodies. Node.js 20 or newer is required.
 
 ## Configuration
 
