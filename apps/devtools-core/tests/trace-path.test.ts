@@ -50,4 +50,23 @@ describe('getTracePath timing', () => {
     expect(result!.path.map((s: any) => s.serviceName)).toEqual(['api-gateway', 'order-service']);
     expect(result!.path[0].representativeOperation).toBe('GET /api/products');
   });
+
+  it('links the actual receiver, direct server children and uninstrumented targets to the calling API', async () => {
+    const rows = [
+      { ...SPANS[0], attributes: { 'server.address': 'localhost', 'server.port': 3020 } },
+      ...SPANS.slice(1),
+      { ...SPANS[3], id: 'direct', parent_span_id: 'g-server', service_name: 'auth', operation_name: 'POST /check' },
+      { ...SPANS[0], id: 'cache', attributes: { 'db.system': 'redis', 'db.name': 'cart' } },
+      { ...SPANS[0], id: 'third-party', attributes: { 'http.method': 'GET', 'http.url': 'https://prices.test/discount?key=secret' } }
+    ];
+    vi.spyOn(pool, 'query').mockResolvedValue({ rows } as any);
+    const result = await new QueryRepository().getTracePath('t1');
+    const gateway = result!.path.find(step => step.serviceName === 'api-gateway')!;
+    expect(gateway.calls.map(call => [call.callerOperation, call.target, call.operation])).toEqual([
+      ['GET /api/products', 'order-service', 'GET /products'],
+      ['GET /api/products', 'redis:cart', 'GET'],
+      ['GET /api/products', 'prices.test', 'GET /discount'],
+      ['GET /api/products', 'auth', 'POST /check'],
+    ]);
+  });
 });

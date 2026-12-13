@@ -1,4 +1,5 @@
 import { pool, requireDb } from '../connection.js';
+import { dependencyTarget, httpOperation } from '../../services/dependency.js';
 
 export class QueryRepository {
   async getRequestsSummary(params: any = {}) {
@@ -377,16 +378,46 @@ export class QueryRepository {
       ORDER BY sv.name
     `;
 
+    // The receiving server can arrive in a later export. Resolve its identity
+    // at read time, and retain fallbacks for spans stored before target tagging.
     const edgesQuery = `
-      SELECT s.service_name AS source,
-             COALESCE(s.attributes->>'server.address', s.attributes->>'net.peer.name') AS target,
-             COUNT(*)::int AS request_count,
-             COUNT(*) FILTER (WHERE s.status = 'error')::int AS error_count,
-             ROUND(AVG(s.duration_ms))::int AS avg_duration_ms,
-             ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY s.duration_ms))::int AS p95_duration_ms
-      FROM spans s
-      WHERE s.span_type = 'client'
-        AND COALESCE(s.attributes->>'server.address', s.attributes->>'net.peer.name') IS NOT NULL
+      WITH calls AS (
+        SELECT s.service_name AS source, s.status, s.duration_ms,
+             COALESCE(receiver.service_name, s.attributes->>'backendbhai.target',
+               s.attributes->>'peer.service', s.attributes->>'service.peer.name',
+               CASE WHEN COALESCE(s.attributes->>'server.address', s.attributes->>'net.peer.name')
+                         IN ('localhost', '127.0.0.1', '::1', '[::1]')
+                 THEN regexp_replace(COALESCE(s.attributes->>'server.address', s.attributes->>'net.peer.name'), '^::1$', '[::1]')
+                      || ':' || COALESCE(s.attributes->>'server.port', s.attributes->>'net.peer.port') END,
+               s.attributes->>'server.address', s.attributes->>'net.peer.name',
+               s.attributes->>'network.peer.address', s.attributes->>'net.peer.ip',
+               (COALESCE(s.attributes->>'db.system.name', s.attributes->>'db.system') ||
+                 COALESCE(':' || COALESCE(s.attributes->>'db.namespace', s.attributes->>'db.name'), '')),
+               s.attributes->>'messaging.system',
+               substring(COALESCE(s.attributes->>'url.full', s.attributes->>'http.url')
+                 from '^https?://(?:[^/?#@]*@)?([^/?#@]+)'),
+               s.attributes->>'http.host', 'external-service') AS target
+        FROM spans s
+        LEFT JOIN LATERAL (
+          SELECT r.service_name FROM spans r
+          WHERE r.trace_id = s.trace_id AND r.parent_span_id = s.id AND r.span_type = 'server'
+          ORDER BY r.start_time, r.id LIMIT 1
+        ) receiver ON true
+        WHERE s.span_type = 'client'
+        UNION ALL
+        -- A service can propagate context without exporting a client span.
+        SELECT parent.service_name, child.status, child.duration_ms, child.service_name
+        FROM spans child JOIN spans parent
+          ON parent.trace_id = child.trace_id AND parent.id = child.parent_span_id
+        WHERE child.span_type = 'server' AND parent.span_type <> 'client'
+          AND child.service_name <> parent.service_name
+      )
+      SELECT source, target, COUNT(*)::int AS request_count,
+             COUNT(*) FILTER (WHERE status = 'error')::int AS error_count,
+             ROUND(AVG(duration_ms))::int AS avg_duration_ms,
+             ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms))::int AS p95_duration_ms
+      FROM calls
+      WHERE source <> target
       GROUP BY 1, 2
     `;
 
@@ -398,10 +429,20 @@ export class QueryRepository {
     // A service that emits root spans looks like an entry point, but anything called
     // directly (a health probe on its own port, say) also produces root spans. The
     // real entry point is the one nothing else calls, so inbound edges decide it.
-    const calledByOthers = new Set(edgesRes.rows.map((e: any) => e.target));
+    const edges = edgesRes.rows;
+    const calledByOthers = new Set(edges.map(e => e.target));
+    const nodes = new Map(nodesRes.rows.map(n => [n.id, n]));
+    for (const target of calledByOthers) {
+      if (!nodes.has(target)) {
+        nodes.set(target, { id: target, label: target, kind: 'external', span_count: 0,
+          error_count: 0, avg_duration_ms: 0, p95_duration_ms: 0 });
+      }
+    }
 
     return {
-      nodes: nodesRes.rows.map((n: any) => ({
+      nodes: [...nodes.values()].filter(n =>
+        n.kind === 'service' || n.kind === 'gateway' || !n.kind || n.span_count || calledByOthers.has(n.id)
+      ).map((n: any) => ({
         id: n.id,
         label: n.label,
         kind:
@@ -415,7 +456,7 @@ export class QueryRepository {
         avgDurationMs: n.avg_duration_ms,
         p95DurationMs: n.p95_duration_ms
       })),
-      edges: edgesRes.rows.map((e: any) => ({
+      edges: edges.map((e: any) => ({
         source: e.source,
         target: e.target,
         requestCount: e.request_count,
@@ -430,7 +471,7 @@ export class QueryRepository {
   // work that survived only as compiled dist output.
   async getTracePath(traceId: string) {
     const spans = await pool.query(
-      'SELECT * FROM spans WHERE trace_id = $1 ORDER BY start_time ASC',
+      'SELECT * FROM spans WHERE trace_id = $1 ORDER BY start_time ASC, id',
       [traceId]
     );
     if (spans.rows.length === 0) return null;
@@ -448,6 +489,20 @@ export class QueryRepository {
       Math.max(0, parseInt(s.duration_ms || '0', 10) - (childDurationByParent.get(s.id) || 0));
 
     const orderedServices: string[] = [];
+    const receivers = new Map<string, any>();
+    const directCalls = new Map<string, typeof spans.rows>();
+    const byId = new Map(spans.rows.map(s => [s.id, s]));
+    for (const span of spans.rows) {
+      if (span.span_type === 'server' && span.parent_span_id && !receivers.has(span.parent_span_id)) {
+        receivers.set(span.parent_span_id, span);
+      }
+      const parent = byId.get(span.parent_span_id);
+      if (span.span_type === 'server' && parent && parent.span_type !== 'client' && parent.service_name !== span.service_name) {
+        const calls = directCalls.get(parent.service_name) ?? [];
+        calls.push(span);
+        directCalls.set(parent.service_name, calls);
+      }
+    }
     const svcMap = new Map<string, { firstSpan: any; lastSpan: any; spanCount: number; errorCount: number }>();
 
     for (const s of spans.rows) {
@@ -486,6 +541,29 @@ export class QueryRepository {
       const representativeOp =
         ops.find((o: any) => o.kind === 'server') ?? ops.find((o: any) => o.kind === 'client') ?? ops[0];
 
+      const clients = serviceRows.filter(s => s.span_type === 'client');
+      const calls = [...clients, ...(directCalls.get(serviceName) ?? [])].map(s => {
+        const attributes = this.parseJson(s.attributes) || {};
+        const receiver = s.span_type === 'server' ? s : receivers.get(s.id);
+        let caller = byId.get(s.parent_span_id);
+        const visited = new Set<string>();
+        while (caller && caller.span_type !== 'server' && !visited.has(caller.id)) {
+          visited.add(caller.id);
+          caller = byId.get(caller.parent_span_id);
+        }
+        const statusCode = Number(attributes['http.response.status_code'] ?? attributes['http.status_code']);
+        return {
+          callerOperation: caller?.span_type === 'server' && caller.service_name === serviceName
+            ? httpOperation(this.parseJson(caller.attributes) || {}, caller.operation_name) : serviceName,
+          target: receiver?.service_name || attributes['backendbhai.target'] || dependencyTarget(attributes),
+          operation: receiver ? httpOperation(this.parseJson(receiver.attributes) || {}, receiver.operation_name)
+            : httpOperation(attributes, s.operation_name),
+          durationMs: Number(s.duration_ms),
+          statusCode: Number.isInteger(statusCode) ? statusCode : null,
+          status: s.status,
+        };
+      });
+
       // Spans of one service frequently share a start_time to the millisecond, so the
       // last span in start order is not the one that finishes last (it's often a 0ms
       // tcp.connect). The service window must come from min(start) and max(end).
@@ -497,6 +575,7 @@ export class QueryRepository {
         label: serviceName,
         serviceName,
         representativeOperation: representativeOp ? representativeOp.id : '',
+        calls,
         isBusinessOperation: !!representativeOp,
         spanCount: entry.spanCount,
         errorCount: entry.errorCount,

@@ -3,18 +3,17 @@
 > **Inspect backend requests in your browser.**
 
 BackendBhai pairs a local Node.js request inspector with a standalone OpenTelemetry
-platform. Both use the System Topology Graph dashboard. The local inspector shows
-incoming requests as they happen. The standalone platform records traces and maps
+platform. Both use the System Topology Graph dashboard. The local inspector links
+incoming requests to their downstream HTTP calls. The standalone platform records traces and maps
 dependencies from the spans your services export.
 
 ## Install the Node.js inspector
 
-Use **Node.js 20 or newer** and npm. Open a terminal in your app's directory, next
-to its `package.json`. Install the prebuilt package from the public GitHub release.
-[BackendBhai v0.1.1 release](https://github.com/sameer-codes-ai/BackendBhai/releases/tag/maybeWorking)
+Use **Node.js 20 or newer** and npm. From your app's directory, install the
+[v0.1.2 package](backendbhai-instrument-0.1.2.tgz) from this checkout. Substitute the path on your machine.
 
 ```sh
-npm install --save-dev "https://github.com/sameer-codes-ai/BackendBhai/releases/download/maybeWorking/backendbhai-instrument-0.1.1.tgz"
+npm install --save-dev "/path/to/BackendBhai/backendbhai-instrument-0.1.2.tgz"
 ```
 
 Prefix your usual start command with `npx backendbhai`.
@@ -27,12 +26,15 @@ Prefix your usual start command with `npx backendbhai`.
 
 1. Open the **Inspector** URL printed in your terminal, such as `http://127.0.0.1:54321`.
 2. Send a request to your app on **its usual port** through its frontend, browser, or API client.
-3. Select the request in the dashboard sidebar to highlight its service and see its HTTP status and duration.
+3. Select the request in the sidebar to highlight its dependencies. Each call shows the caller, destination, method, path, status and duration.
 
-Version 0.1.1 shows pending, completed, and aborted requests and keeps the most recent
-500 in memory for each session. The inspector captures request paths, methods, status
-codes, and timings. Local graph nodes represent observed services. For downstream
-HTTP and database dependencies, send instrumented spans to the
+Version 0.1.2 tracks outbound calls through Node's HTTP/HTTPS clients and Undici,
+including built-in `fetch`. For example, when `POST /checkout` calls `GET /stock`,
+selecting the checkout request shows that relationship. The inspector joins
+loopback calls between Node servers launched under the same command. Other HTTP
+targets appear by host and port. Each session retains the last 500 incoming
+requests and up to 256 calls per request. For tracing across independent
+processes or recording database dependencies, send instrumented spans to the
 [standalone collector](#connecting-your-own-product).
 See the [package configuration](packages/instrumentation/README.md#configuration)
 to choose a port or set the service name.
@@ -348,7 +350,7 @@ Configure your OpenTelemetry trace exporter to send OTLP to `http://localhost:43
 `OTEL_SERVICE_NAME` so its spans group under the right node. For an app running on
 another machine, use a collector address it can reach.
 
-For Node.js, [install the release package](#install-the-nodejs-inspector), then run
+For Node.js, [install the package](#install-the-nodejs-inspector), then run
 your app with the collector endpoint set. In Bash:
 
 ```bash

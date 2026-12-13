@@ -72,7 +72,10 @@ export default function App() {
   const dragStartHeight = useRef(0);
 
   // 1. Explicit Inspection State Machine (Trace/Graph/Node Focus)
-  const inspection = useInspectionMachine(isLocalInspector ? requests : undefined);
+  const inspection = useInspectionMachine(requests);
+  const selectedCalls = inspection.tracePath?.flatMap(step =>
+    (step.calls ?? []).map(call => ({ ...call, source: step.serviceName }))
+  );
   const selectedTraceId = inspection.selectedTraceId;
   const selectedNodeId = inspection.selectedNodeId;
   const hoveredNodeId = inspection.hoveredNodeId;
@@ -404,9 +407,9 @@ export default function App() {
 
       // What happened at the far end of this call decides the colour of the flow:
       // it failed, it was slow, or it was fine.
-      const hopMs = t.traceTotalMs;
+      const hopMs = edge.inSelectedTrace ? edge.traceDurationMs : undefined;
       const flowState: 'error' | 'slow' | 'ok' =
-        t.traceStatus === 'error'
+        edge.traceError
           ? 'error'
           : hopMs !== undefined && hopMs >= SLOW_HOP_MS
           ? 'slow'
@@ -684,6 +687,23 @@ export default function App() {
             <p className="text-earth-muted text-sm mt-1">
               Discovered from telemetry. Drag to pan, scroll to zoom, hover a node to trace pathways.
             </p>
+          )}
+          {selectedCalls && selectedCalls.length > 0 && (
+            <ul aria-label="API calls" className="mt-3 mx-auto max-w-4xl max-h-32 overflow-auto text-xs font-mono text-left">
+              {selectedCalls.map((call, index) => (
+                <li key={index} className="flex items-baseline gap-2 px-2 py-1 border-b border-earth-border">
+                  <span className="flex-1 break-all text-earth-text">
+                    <strong>{call.source}</strong> {call.callerOperation}
+                    <span className="text-earth-accent"> → </span>
+                    <strong>{call.target}</strong> {call.operation}
+                  </span>
+                  <span className={call.status === 'error' ? 'text-earth-error' : 'text-earth-muted'}>
+                    {call.statusCode ?? (call.status === 'error' ? 'Failed' : '')}
+                  </span>
+                  <span className="text-earth-muted">{ms(call.durationMs)}</span>
+                </li>
+              ))}
+            </ul>
           )}
           {topologyStatus === 'refreshing' && (
             <p className="flex items-center justify-center gap-2 text-earth-muted text-xs mt-2">

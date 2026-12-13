@@ -11,6 +11,7 @@ export interface RequestSummary {
   rootService: string;
   hasError: boolean;
   state?: 'pending' | 'completed' | 'aborted';
+  callCount?: number;
 }
 
 export interface TopologyNode {
@@ -40,6 +41,14 @@ export interface TopologySnapshot {
 
 export interface TracePathStep {
   serviceName: string;
+  calls?: {
+    callerOperation: string;
+    target: string;
+    operation: string;
+    durationMs: number | null;
+    statusCode: number | null;
+    status: 'ok' | 'error';
+  }[];
   representativeOperation: string;
   spanCount: number;
   errorCount: number;

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
-import { requestPath, requestSummary, requestTopology } from './dashboard';
+import { indexRequests, requestPath, requestSummary, requestTopology } from './dashboard';
 import { parseObservation, RequestStore } from './store';
 import type { RequestObservation } from './types';
 
@@ -51,8 +51,10 @@ export async function startLocalInspector(port: number, unref = false) {
   let authority: string;
 
   const publish = (observation: RequestObservation) => {
-    if (!store.accept(observation)) return;
-    const event = `data: ${JSON.stringify({ type: 'new_request', data: requestSummary(observation) })}\n\n`;
+    const recorded = store.accept(observation);
+    if (!recorded || !clients.size) return;
+    const data = requestSummary(recorded, indexRequests(store.snapshot()));
+    const event = `data: ${JSON.stringify({ type: 'new_request', data })}\n\n`;
     for (const client of clients) {
       // Bound the write buffer when a tab stops reading updates.
       if (client.writableLength > 256 * 1024) client.destroy();
@@ -94,7 +96,9 @@ export async function startLocalInspector(port: number, unref = false) {
 
     if (path === '/api/v1/requests') {
       const limit = Math.max(1, Math.min(500, Number.parseInt(url.searchParams.get('limit') ?? '', 10) || 50));
-      sendJson(reply, { data: store.snapshot().slice(0, limit).map(requestSummary) });
+      const requests = store.snapshot();
+      const index = indexRequests(requests);
+      sendJson(reply, { data: requests.slice(0, limit).map(request => requestSummary(request, index)) });
       return;
     }
 
@@ -106,7 +110,7 @@ export async function startLocalInspector(port: number, unref = false) {
     const traceId = path.match(/^\/api\/v1\/traces\/([\da-f-]{36})\/path$/)?.[1];
     if (traceId) {
       const observation = store.get(traceId);
-      if (observation) sendJson(reply, requestPath(observation));
+      if (observation) sendJson(reply, requestPath(observation, store.snapshot()));
       else reply.writeHead(404).end();
       return;
     }
